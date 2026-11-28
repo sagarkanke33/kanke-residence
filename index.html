@@ -170,6 +170,7 @@ const M = {
   grass: new THREE.MeshStandardMaterial({ color: 0x9bb27c, roughness: 1 }),
   road: new THREE.MeshStandardMaterial({ color: 0x4a4d52, roughness: 1 }),
   car: new THREE.MeshStandardMaterial({ color: 0xb3262d, roughness: 0.4, metalness: 0.3 }),
+  bay: new THREE.MeshStandardMaterial({ color: 0xf2d14b, roughness: 0.8 }),
 };
 // Walls are shaded by the way each face points (box faces: +x, -x, +y, -y, +z, -z), so
 // corners, wall ends and door reveals stand out from one another instead of blending into one tone.
@@ -218,7 +219,6 @@ const FINISH = {
   lobby: { name: 'Stair lobby', ceil: 0xe4dcef, ...pattern(3, (ctx, s) => { ctx.fillStyle = '#6f6a73'; ctx.fillRect(0, 0, s, s); speckle(ctx, s, ['#2f2c33', '#a29aa8', '#cfc7cf'], 900); }) },
   park: { name: 'Parking', ceil: 0xd9d9d9, ...pattern(8, (ctx, s) => {
     ctx.fillStyle = '#a3a39e'; ctx.fillRect(0, 0, s, s); speckle(ctx, s, ['#8e8e88', '#b6b6b0'], 600);
-    ctx.strokeStyle = '#f2d14b'; ctx.lineWidth = 4; ctx.strokeRect(2, 2, s - 4, s - 4);
   }) },
 };
 const ceilMats = Object.fromEntries(Object.entries(FINISH).map(([k, f]) =>
@@ -278,8 +278,14 @@ function wall(parent, lvl, [x1, y1, x2, y2], openings = [], { h = WH, mat = WALL
     }
     // keep the door's swing clear on both sides (as deep as the door is wide, 2'6" for open passages),
     // and note windows so tall furniture avoids them
-    const swing = type === 'door' ? Math.min(3, b - a) : 2.5;
-    if (type === 'door' || type === 'op') plan.doors[fi].push(alongX ? [a, y1 - swing, b, y2 + swing] : [x1 - swing, a, x2 + swing, b]);
+    const swing = type === 'door' ? Math.max(2.5, Math.min(3, b - a)) : 2.5;
+    // `near` is the strip right at the doorway; bathroom fixtures only keep that clear (small WC doors open outward)
+    if (type === 'door' || type === 'op') plan.doors[fi].push({
+      z: alongX ? [a, y1 - swing, b, y2 + swing] : [x1 - swing, a, x2 + swing, b],
+      near: alongX ? [a, y1 - 1.2, b, y2 + 1.2] : [x1 - 1.2, a, x2 + 1.2, b],
+      // the two spots a person stands at to go through it (used by the walk-through check)
+      sides: alongX ? [[(a + b) / 2, y1 - 1], [(a + b) / 2, y2 + 1]] : [[x1 - 1, (a + b) / 2], [x2 + 1, (a + b) / 2]],
+    });
     if (WIN[type]) plan.wins[fi].push(alongX ? [a, y1 - 0.4, b, y2 + 0.4] : [x1 - 0.4, a, x2 + 0.4, b]);
     if (type === 'door' && h > DOOR_H) {
       frame(a, a + 0.15, 0, DOOR_H, M.doorFrame, 0.06);
@@ -414,18 +420,74 @@ function terrace(o) {
 function car(parent, x, y) {   // parked nose-out, x/y = back-left corner in feet
   box(parent, x, y, x + 5.7, y + 13.5, 0.8, 3.2, M.car);
   box(parent, x + 0.5, y + 3, x + 5.2, y + 9.5, 3.2, 4.6, M.glass);
+  // painted bay outline 9" clear of the car on each side
+  const [bx1, by1, bx2, by2] = [x - 0.75, y - 0.75, x + 6.45, y + 14.25];
+  for (const r of [[bx1, by1, bx2, by1 + 0.15], [bx1, by2 - 0.15, bx2, by2], [bx1, by1, bx1 + 0.15, by2], [bx2 - 0.15, by1, bx2, by2]]) {
+    const line = box(parent, ...r, 0.04, 0.06, M.bay);
+    line.castShadow = false; line.userData.decor = true;
+  }
 }
 
 // =====================================================================================
 // Furniture ("With furniture" mode). Standard Indian sizes in feet. Each piece is built in its own frame:
 // width along the wall (x), depth out from the wall (z, back against the wall at z = 0), height up (y).
 // =====================================================================================
-const newPlan = () => ({ walls: [[], [], [], []], doors: [[], [], [], []], wins: [[], [], [], []], rooms: [], furn: [] });
+const newPlan = () => ({ walls: [[], [], [], []], doors: [[], [], [], []], wins: [[], [], [], []], rooms: [], furn: [], grids: [] });
+
+// ---- Walkability. Each storey is rasterised into 3" cells. Walls are padded by 6" and furniture by 11"
+// (half a person's width plus elbow room), so any path left open is about 1'6" beside a wall and 2' between
+// pieces of furniture. A piece may only go where every part of the floor stays reachable from the stair
+// lobby / entrance, and where its own usable side can still be reached.
+const CELL = 0.25, GW = Math.ceil(W / CELL), GD = Math.ceil(D / CELL);
+const WALL_PAD = 0.5, FURN_PAD = 0.9, LOST_LIMIT = 48;   // 48 cells = 3 sq ft of floor allowed to become unreachable
+function markRect(mask, [x1, y1, x2, y2], pad) {
+  const i1 = Math.max(0, Math.ceil((x1 - pad) / CELL - 0.5)), i2 = Math.min(GW - 1, Math.floor((x2 + pad) / CELL - 0.5));
+  const j1 = Math.max(0, Math.ceil((y1 - pad) / CELL - 0.5)), j2 = Math.min(GD - 1, Math.floor((y2 + pad) / CELL - 0.5));
+  for (let j = j1; j <= j2; j++) for (let i = i1; i <= i2; i++) mask[j * GW + i] = 1;
+}
+function reach(grid, mask) {   // flood fill from the entrances; returns cells reached and free cells left unreachable
+  const seen = new Uint8Array(GW * GD), queue = [];
+  for (const [x, y] of grid.seeds) {
+    const ci = Math.floor(x / CELL), cj = Math.floor(y / CELL);
+    search: for (let r = 0; r < 10; r++) for (let dj = -r; dj <= r; dj++) for (let di = -r; di <= r; di++) {
+      const i = ci + di, j = cj + dj, k = j * GW + i;
+      if (i >= 0 && j >= 0 && i < GW && j < GD && !mask[k]) { if (!seen[k]) { seen[k] = 1; queue.push(k); } break search; }
+    }
+  }
+  while (queue.length) {
+    const k = queue.pop(), i = k % GW, j = (k - i) / GW;
+    for (const [di, dj] of [[1, 0], [-1, 0], [0, 1], [0, -1]]) {
+      const a = i + di, b = j + dj, n = b * GW + a;
+      if (a >= 0 && b >= 0 && a < GW && b < GD && !mask[n] && !seen[n]) { seen[n] = 1; queue.push(n); }
+    }
+  }
+  let lost = 0;
+  for (let k = 0; k < mask.length; k++) if (!mask[k] && !seen[k]) lost++;
+  return { seen, lost };
+}
+function floorGrid(fi) {
+  if (plan.grids[fi]) return plan.grids[fi];
+  const blocked = new Uint8Array(GW * GD);
+  plan.walls[fi].forEach(r => markRect(blocked, r, WALL_PAD));
+  markRect(blocked, stairHole, 0.3);
+  const entry = plan.rooms.filter(r => r.fi === fi && /LOBBY|STAIR|PARKING/.test(r.name));
+  const seeds = (entry.length ? entry : plan.rooms.filter(r => r.fi === fi)).map(({ r }) => [(r[0] + r[2]) / 2, (r[1] + r[3]) / 2]);
+  const grid = { blocked, seeds };
+  grid.lost = reach(grid, blocked).lost;
+  return (plan.grids[fi] = grid);
+}
+const anyReached = (seen, [x1, y1, x2, y2]) => {
+  for (let y = y1 + CELL / 2; y < y2; y += CELL) for (let x = x1 + CELL / 2; x < x2; x += CELL) {
+    const i = Math.floor(x / CELL), j = Math.floor(y / CELL);
+    if (i >= 0 && j >= 0 && i < GW && j < GD && seen[j * GW + i]) return true;
+  }
+  return false;
+};
 let plan = newPlan();
 const FM = Object.fromEntries(Object.entries({
   wood: 0x7a4a26, oak: 0xb98a56, sheet: 0xeef2f6, blanket: 0x8e3b52, pillow: 0xffffff, fabric: 0x35657f, cushion: 0x5f8eaa,
   rug: 0xb9704f, granite: 0x2c2c30, cabinet: 0x6f8796, steel: 0xb9bec4, black: 0x16171a, ceramic: 0xf5f5f2,
-  mirror: 0xa9c6d6, leaf: 0x3f8b45, pot: 0xb5603a, appliance: 0xe4e7ea, rack: 0x5a4636,
+  mirror: 0xa9c6d6, appliance: 0xe4e7ea, rack: 0x5a4636, bookA: 0x9b2f2f, bookB: 0x2f5d8a, bookC: 0xd9a441,
 }).map(([k, c]) => [k, new THREE.MeshStandardMaterial({
   color: c, roughness: k === 'mirror' || k === 'steel' ? 0.25 : 0.75, metalness: k === 'steel' ? 0.6 : 0, ...clip,
 })]));
@@ -451,6 +513,13 @@ function bedAt(g, x, w) {
   for (let i = 0; i < n; i++) lb(g, x + 0.25 + i * (pw + 0.15), 0.45, x + 0.25 + i * (pw + 0.15) + pw, 1.5, 1.75, 2.1, FM.pillow);
   lb(g, x + 0.05, 3.0, x + w - 0.05, 6.45, 1.75, 1.83, FM.blanket);
 }
+function sofaBody(g, w) {   // 3' deep, seat at 1'4", back at 2'9"
+  lb(g, 0, 0, w, 0.8, 0, 2.75, FM.fabric);
+  lb(g, 0, 0.8, w, 3, 0, 1.3, FM.fabric);
+  lb(g, 0, 0.8, 0.55, 3, 0, 2.1, FM.fabric); lb(g, w - 0.55, 0.8, w, 3, 0, 2.1, FM.fabric);
+  lb(g, 0.55, 0.8, w - 0.55, 2.95, 1.3, 1.55, FM.cushion);
+  lb(g, 0.55, 0.8, w - 0.55, 1.3, 1.55, 2.5, FM.cushion);
+}
 function nightstand(g, x) {
   lb(g, x + 0.1, 0.1, x + 1.5, 1.5, 0, 1.9, FM.oak);
   lb(g, x + 0.55, 0.55, x + 1.05, 1.05, 1.9, 2.6, FM.ceramic);            // lamp
@@ -465,20 +534,17 @@ const PIECES = {
     for (let i = 1; i < n; i++) lb(g, i * w / n - 0.02, 2, i * w / n + 0.02, 2.03, 0.2, 6.8, FM.black);
     for (let i = 0; i < n; i++) { const hx = i % 2 ? i * w / n + 0.15 : (i + 1) * w / n - 0.25; lb(g, hx, 2, hx + 0.1, 2.08, 3.2, 4.2, FM.steel); }
   } }),
+  sofaS: w => ({ w, d: 3, h: 2.75, cl: 1.6, align: 'center', build: g => sofaBody(g, w) }),   // compact, no table
   sofa: w => ({ w, d: 5.8, h: 2.75, cl: 0.6, align: 'center', build: g => {   // sofa + coffee table + rug
-    lb(g, 0, 0, w, 0.8, 0, 2.75, FM.fabric);
-    lb(g, 0, 0.8, w, 3, 0, 1.3, FM.fabric);
-    lb(g, 0, 0.8, 0.55, 3, 0, 2.1, FM.fabric); lb(g, w - 0.55, 0.8, w, 3, 0, 2.1, FM.fabric);
-    lb(g, 0.55, 0.8, w - 0.55, 2.95, 1.3, 1.55, FM.cushion);
-    lb(g, 0.55, 0.8, w - 0.55, 1.3, 1.55, 2.5, FM.cushion);
+    sofaBody(g, w);
     const tw = Math.min(3.5, w - 1.5), tx = (w - tw) / 2;
     lb(g, tx, 4.2, tx + tw, 5.8, 1.25, 1.4, FM.oak);
     for (const [a, b] of [[0.1, 4.3], [tw - 0.3, 4.3], [0.1, 5.5], [tw - 0.3, 5.5]]) lb(g, tx + a, b, tx + a + 0.2, b + 0.2, 0, 1.25, FM.oak);
     lb(g, tx - 0.6, 3.2, tx + tw + 0.6, 5.8, 0, 0.03, FM.rug).userData.decor = true;
   } }),
-  tv: () => ({ w: 5, d: 1.4, h: 4.7, cl: 0, align: 'center', build: g => {   // 5' unit, 55" screen
-    lb(g, 0, 0, 5, 1.4, 0, 1.7, FM.oak);
-    lb(g, 0.5, 0.2, 4.5, 0.35, 2.4, 4.7, FM.black);
+  tv: (w = 5) => ({ w, d: 1.4, h: 4.7, cl: 0, align: 'center', build: g => {   // 5' unit with 55" screen, or 4' with 43"
+    lb(g, 0, 0, w, 1.4, 0, 1.7, FM.oak);
+    lb(g, 0.5, 0.2, w - 0.5, 0.35, w >= 5 ? 2.4 : 2.7, 4.7, FM.black);
   } }),
   dining: () => ({ w: 5.1, d: 4.6, h: 3, cl: 0.4, align: 'center', build: g => {   // 4-seater, table end to the wall
     lb(g, 1.3, 0.3, 3.8, 4.3, 2.35, 2.5, FM.oak);
@@ -498,32 +564,64 @@ const PIECES = {
     lb(g, 0.05, 2.2, 2.25, 2.22, 3.9, 3.95, FM.black);
     lb(g, 1.9, 2.2, 2.0, 2.3, 2.5, 3.7, FM.steel); lb(g, 1.9, 2.2, 2.0, 2.3, 4.1, 5.0, FM.steel);
   } }),
-  wc: () => ({ w: 1.5, d: 2.4, h: 2.8, cl: 0.8, align: 'center', build: g => {
+  wc: () => ({ w: 1.5, d: 2.4, h: 2.8, cl: 0.8, pad: 0.4, align: 'center', build: g => {
     lb(g, 0.15, 0, 1.35, 0.65, 1.3, 2.8, FM.ceramic);
     lb(g, 0.3, 0.65, 1.2, 2.3, 0, 1.3, FM.ceramic);
     lb(g, 0.25, 0.65, 1.25, 2.35, 1.3, 1.38, FM.ceramic);
   } }),
-  basin: () => ({ w: 1.8, d: 1.5, h: 5.6, cl: 0.9, align: 'center', build: g => {   // with mirror above
+  basin: () => ({ w: 1.8, d: 1.5, h: 5.6, cl: 0.9, pad: 0.4, align: 'center', build: g => {   // with mirror above
     lb(g, 0.7, 0.15, 1.1, 0.6, 0, 2.5, FM.ceramic);
     lb(g, 0.05, 0, 1.75, 1.4, 2.5, 2.8, FM.ceramic);
     lb(g, 0.85, 0.1, 0.95, 0.35, 2.8, 3.05, FM.steel);
     lb(g, 0.1, 0, 1.7, 0.05, 3.6, 5.6, FM.mirror);
   } }),
-  shower: () => ({ w: 2.8, d: 2.8, h: 6.8, cl: 0, align: 'corner', build: g => {
+  shower: () => ({ w: 2.8, d: 2.8, h: 6.8, cl: 0, pad: 0.2, align: 'corner', build: g => {
     lb(g, 0, 0, 2.8, 2.8, 0, 0.12, FM.ceramic);
     lb(g, 1.35, 0, 1.45, 0.12, 0, 6.7, FM.steel);
     lb(g, 1.1, 0.12, 1.7, 0.9, 6.55, 6.7, FM.steel);
   } }),
-  washer: () => ({ w: 2, d: 2, h: 2.8, cl: 1.5, align: 'corner', build: g => {
+  washer: () => ({ w: 2, d: 2, h: 2.8, cl: 1.5, pad: 0.4, align: 'corner', build: g => {
     lb(g, 0, 0, 2, 2, 0, 2.8, FM.appliance);
     lb(g, 0.5, 2, 1.5, 2.03, 0.8, 1.8, FM.black);
     lb(g, 0.1, 2, 1.9, 2.03, 2.35, 2.65, FM.steel);
   } }),
-  plant: () => ({ w: 1.3, d: 1.3, h: 3.4, cl: 0, align: 'corner', build: g => {
-    lb(g, 0.25, 0.25, 1.05, 1.05, 0, 1.1, FM.pot);
-    const leaf = new THREE.Mesh(new THREE.IcosahedronGeometry(0.7, 1), FM.leaf);
-    leaf.position.set(0.65, 2.0, 0.65); leaf.scale.set(1, 1.3, 1); leaf.castShadow = true; leaf.userData.furn = true;
-    g.add(leaf);
+  armchair: () => ({ w: 2.7, d: 3, h: 2.75, cl: 1.2, align: 'corner', build: g => sofaBody(g, 2.7) }),
+  sideTable: () => ({ w: 1.6, d: 1.6, h: 2.7, cl: 0, align: 'corner', build: g => {
+    lb(g, 0.1, 0.1, 1.5, 1.5, 1.85, 2.0, FM.oak);
+    for (const [a, b] of [[0.15, 0.15], [1.25, 0.15], [0.15, 1.25], [1.25, 1.25]]) lb(g, a, b, a + 0.2, b + 0.2, 0, 1.85, FM.oak);
+    lb(g, 0.55, 0.55, 1.05, 1.05, 2.0, 2.7, FM.ceramic);   // lamp
+  } }),
+  bookshelf: () => ({ w: 3, d: 1.2, h: 6, cl: 1.5, align: 'corner', build: g => {
+    lb(g, 0, 0, 3, 0.1, 0, 6, FM.wood);
+    lb(g, 0, 0, 0.1, 1.2, 0, 6, FM.wood); lb(g, 2.9, 0, 3, 1.2, 0, 6, FM.wood);
+    const books = [FM.bookA, FM.bookB, FM.bookC];
+    for (let k = 0; k < 5; k++) {
+      const y = k * 1.2;
+      lb(g, 0.1, 0.1, 2.9, 1.2, y, y + 0.08, FM.wood);
+      if (k < 4) for (let b = 0; b < 3; b++) lb(g, 0.2 + b * 0.9, 0.2, 0.9 + b * 0.9, 1.0, y + 0.08, y + 0.85 + (b % 2) * 0.15, books[(k + b) % 3]);
+    }
+    lb(g, 0.1, 0.1, 2.9, 1.2, 5.92, 6, FM.wood);
+  } }),
+  dresser: () => ({ w: 3, d: 2.8, h: 5.6, cl: 1.2, align: 'corner', build: g => {   // dressing table, mirror, stool
+    lb(g, 0, 0, 3, 1.5, 0, 2.5, FM.oak);
+    lb(g, 0.3, 0, 2.7, 0.08, 3.0, 5.6, FM.mirror);
+    lb(g, 0.25, 0.02, 2.75, 0.1, 2.9, 5.7, FM.wood);
+    lb(g, 1.0, 1.7, 2.0, 2.7, 0, 1.5, FM.cushion);   // stool
+  } }),
+  studyS: () => ({ w: 3, d: 3, h: 3, cl: 0.6, align: 'corner', build: g => {   // compact desk 3' x 1'8"
+    lb(g, 0, 0, 3, 1.7, 2.4, 2.55, FM.oak);
+    lb(g, 0, 0, 0.15, 1.7, 0, 2.4, FM.oak); lb(g, 2.85, 0, 3, 1.7, 0, 2.4, FM.oak);
+    chair(g, 0.85, 1.7, 'front');
+  } }),
+  run: w => ({ w, d: 2, h: 2.9, cl: 2.3, align: 'corner', build: g => {   // second kitchen counter run with a microwave
+    lb(g, 0, 0, w, 1.9, 0, 2.7, FM.cabinet);
+    lb(g, 0, 0, w, 2, 2.7, 2.85, FM.granite);
+    for (let x = 1.5; x < w - 0.3; x += 1.5) lb(g, x - 0.02, 1.9, x + 0.02, 1.93, 0.35, 2.6, FM.black);
+    lb(g, w - 1.9, 0.2, w - 0.2, 1.5, 2.85, 3.85, FM.black);
+  } }),
+  bench: () => ({ w: 3, d: 1.4, h: 1.6, cl: 1, align: 'corner', build: g => {
+    lb(g, 0, 0, 3, 1.4, 1.25, 1.55, FM.oak);
+    lb(g, 0.1, 0.1, 0.35, 1.3, 0, 1.25, FM.oak); lb(g, 2.65, 0.1, 2.9, 1.3, 0, 1.25, FM.oak);
   } }),
   chair1: () => ({ w: 1.6, d: 1.6, h: 3, cl: 0.3, align: 'corner', build: g => chair(g, 0.15, 0.15, 'back') }),
   dining2: () => ({ w: 2.5, d: 5.4, h: 3, cl: 0.4, align: 'center', build: g => {   // 2-seater against the wall
@@ -546,24 +644,29 @@ const PIECES = {
     chair(g, 1.1, 2.0, 'front');
   } }),
 };
-// Room name → pieces in order; each piece lists sizes to try, biggest first. The hardest-to-fit piece goes
+const area = r => (r[2] - r[0]) * (r[3] - r[1]);
+// Room name (and optional size test) → pieces in order; each piece lists sizes to try, biggest first. The hardest-to-fit piece goes
 // first (a wardrobe can't sit under a window; a fridge needs a solid wall), the flexible ones after.
 const FURNISH = [
-  [/^M\.? ?BED/, [[['wardrobe', 6], ['wardrobe', 5], ['wardrobe', 4], ['wardrobe', 3]], [['bedNS', 6], ['bedNS', 5], ['bed', 6], ['bed', 5]], [['study']]]],
-  [/BEDROOM/, [[['wardrobe', 5], ['wardrobe', 4], ['wardrobe', 3]], [['bedNS', 5], ['bed', 5], ['bedNS', 3], ['bed', 3]], [['study']]]],
+  [/^M\.? ?BED/, [[['wardrobe', 6], ['wardrobe', 5], ['wardrobe', 4], ['wardrobe', 3]], [['bedNS', 6], ['bedNS', 5], ['bed', 6], ['bed', 5]], [['dresser']], [['study'], ['studyS']], [['armchair']]]],
+  [/BEDROOM/, [[['wardrobe', 5], ['wardrobe', 4], ['wardrobe', 3]], [['bedNS', 5], ['bed', 5], ['bedNS', 3], ['bed', 3]], [['study'], ['studyS']], [['dresser']], [['armchair']]]],
   [/^WIW$/, [[['wardrobe', 5], ['wardrobe', 4]], [['wardrobe', 5], ['wardrobe', 4], ['wardrobe', 3]]]],
-  [/KITCHEN/, [[['fridge']], [['counter', 9], ['counter', 8], ['counter', 7], ['counter', 6], ['counter', 5], ['counter', 4], ['counter', 3]]]],
-  [/HALL|LIVING/, [[['sofa', 6.5], ['sofa', 5]], [['tv']], [['dining'], ['dining2']], [['plant']]]],
-  [/FOYER/, [[['shoe']], [['plant']]]],
+  [/KITCHEN/, [[['fridge']], [['counter', 9], ['counter', 8], ['counter', 7], ['counter', 6], ['counter', 5], ['counter', 4], ['counter', 3]], [['run', 6], ['run', 5], ['run', 4], ['run', 3]]]],
+  [/HALL|LIVING/, [[['sofaS', 5], ['sofaS', 4]], [['tv', 5], ['tv', 4]], [['sideTable']], [['bookshelf']]], r => area(r) < 100],   // small 1RK halls
+  [/HALL|LIVING/, [[['sofa', 6.5], ['sofa', 5], ['sofaS', 6.5], ['sofaS', 5]], [['tv', 5], ['tv', 4]], [['dining'], ['dining2']], [['armchair']], [['sideTable']], [['bookshelf']]]],
+  [/FOYER/, [[['shoe']], [['bench']]]],
   [/BATH/, [[['shower']], [['basin']]]],
   [/TOILET|^WC$/, [[['wc']], [['basin']]]],
   [/^WB$/, [[['basin']]]],
   [/DRY/, [[['washer']]]],
-  [/BALCONY/, [[['chairs'], ['chair1']], [['plant']]]],
+  [/BALCONY/, [[['washer']]], r => Math.min(r[2] - r[0], r[3] - r[1]) < 2.8],   // narrow utility balcony
+  [/BALCONY/, [[['chairs'], ['chair1']]]],
 ];
 const overlaps = (a, b, e = 0.08) => a[0] < b[2] - e && a[2] > b[0] + e && a[1] < b[3] - e && a[3] > b[1] + e;
 const within = (a, r) => a[0] >= r[0] - 0.12 && a[1] >= r[1] - 0.12 && a[2] <= r[2] + 0.12 && a[3] <= r[3] + 0.12;
-const PRIORITY = { bed: 10, bedNS: 10, sofa: 10, counter: 10, wc: 10, wardrobe: 6, fridge: 5, tv: 4, shower: 4, basin: 3, dining: 2 };
+// essentials outweigh any number of extras, so a room never trades its bed for a dressing table
+const PRIORITY = { bed: 100, bedNS: 100, sofa: 100, sofaS: 100, counter: 100, wc: 100, wardrobe: 30, fridge: 20, tv: 15, shower: 15,
+  basin: 10, dining: 5, run: 4, study: 3, dresser: 3 };
 const OPPOSITE = { back: 'front', front: 'back', left: 'right', right: 'left' };
 // Try every wall of the room and every position along it; take the first spot clear of doors, walls,
 // windows (tall pieces only) and furniture already placed, with walking room in front.
@@ -585,27 +688,65 @@ function placePiece(room, variants, sides, taken) {
         const cz = !p.cl ? null : side === 'back' ? [fp[0], fp[3], fp[2], fp[3] + p.cl] : side === 'front' ? [fp[0], fp[1] - p.cl, fp[2], fp[1]]
           : side === 'left' ? [fp[2], fp[1], fp[2] + p.cl, fp[3]] : [fp[0] - p.cl, fp[1], fp[0], fp[3]];
         if (!within(fp, room.r) || (cz && !within(cz, room.r))) continue;
-        if (plan.doors[room.fi].some(z => overlaps(fp, z))) continue;
+        if (plan.doors[room.fi].some(d => overlaps(fp, p.pad != null ? d.near : d.z))) continue;
+        if (p.pad == null && room.open.some(z => overlaps(fp, z))) continue;   // keep open passages clear
         if (plan.walls[room.fi].some(z => overlaps(fp, z))) continue;
         if (p.h > WIN.win[0] && plan.wins[room.fi].some(z => overlaps(fp, z))) continue;
         if (taken.some(o => overlaps(fp, o.fp, 0.02) || (o.cz && overlaps(fp, o.cz, 0.02)))) continue;
         if (cz && (taken.some(o => overlaps(cz, o.fp, 0.02)) || plan.walls[room.fi].some(z => overlaps(cz, z)))) continue;
+        // people must still get everywhere, and reach this piece from its usable side
+        const grid = floorGrid(room.fi), trial = grid.blocked.slice();
+        const pad = p.pad ?? FURN_PAD;   // fixtures you stand right up against (WC, basin) need less room around them
+        markRect(trial, fp, pad);
+        const { seen, lost } = reach(grid, trial);
+        if (lost - grid.lost > LOST_LIMIT) continue;
+        if (cz) {
+          const reachDepth = p.cl + pad + 0.6;
+          const az = side === 'back' ? [fp[0], fp[3], fp[2], fp[3] + reachDepth] : side === 'front' ? [fp[0], fp[1] - reachDepth, fp[2], fp[1]]
+            : side === 'left' ? [fp[2], fp[1], fp[2] + reachDepth, fp[3]] : [fp[0] - reachDepth, fp[1], fp[0], fp[3]];
+          if (!anyReached(seen, az)) continue;
+        }
+        grid.blocked = trial; grid.lost = lost;
         const g = new THREE.Group();
         p.build(g);
         g.rotation.y = { back: 0, front: Math.PI, left: Math.PI / 2, right: -Math.PI / 2 }[side];
         g.position.set(side === 'back' ? t : side === 'front' ? t + p.w : side === 'left' ? x1 : x2, room.lvl + 0.04,
           side === 'back' ? y1 : side === 'front' ? y2 : side === 'left' ? t + p.w : t);
         taken.push({ fp, cz });
+        g.userData.piece = { kind, size, side, fp };
         return { g, side, kind };
       }
     }
   }
   return null;
 }
+// Where a room's edge has no wall (a gap into a passage, an open kitchen), people walk through just like a
+// doorway, so keep 2'6" in front of it clear too. Found by probing just outside each edge for wall.
+function openEdges(room) {
+  const [x1, y1, x2, y2] = room.r, walls = plan.walls[room.fi], zones = [], P = 0.25, DEPTH = 2.5;
+  const solid = (x, y) => x <= 0.05 || y <= 0.05 || x >= W - 0.05 || y >= D - 0.05
+    || walls.some(w => x >= w[0] - 0.05 && x <= w[2] + 0.05 && y >= w[1] - 0.05 && y <= w[3] + 0.05);
+  const edges = [
+    [x1, x2, t => [t, y1 - P], (a, b) => [a, y1, b, y1 + DEPTH]],
+    [x1, x2, t => [t, y2 + P], (a, b) => [a, y2 - DEPTH, b, y2]],
+    [y1, y2, t => [x1 - P, t], (a, b) => [x1, a, x1 + DEPTH, b]],
+    [y1, y2, t => [x2 + P, t], (a, b) => [x2 - DEPTH, a, x2, b]],
+  ];
+  for (const [lo, hi, probe, zone] of edges) {
+    let start = null;
+    for (let t = lo + 0.125; t < hi + 0.25; t += 0.25) {   // the last step (past the edge) closes a run that reaches the corner
+      const open = t < hi && !solid(...probe(t));
+      if (open && start === null) start = t;
+      if (!open && start !== null) { if (t - start >= 1) zones.push(zone(start - 0.125, t - 0.125)); start = null; }
+    }
+  }
+  return zones;
+}
 function furnish() {
   const skipped = [];
+  for (const room of plan.rooms) room.open = openEdges(room);
   for (const room of plan.rooms) {
-    const rule = FURNISH.find(([re]) => re.test(room.name));
+    const rule = FURNISH.find(([re, , fits]) => re.test(room.name) && (!fits || fits(room.r)));
     if (!rule) continue;
     if (!room.g.userData.furnGroup) {
       room.g.userData.furnGroup = new THREE.Group();
@@ -614,23 +755,30 @@ function furnish() {
     }
     // try the room's pieces in the listed order and with the first two swapped; keep whichever layout
     // fits the more important pieces (a bed matters more than a study table)
-    const groups = rule[1], orders = [groups];
+    // a design option may ask for a different arrangement in one room: pieces placed first and preferred walls
+    const pref = OPTIONS[opt].furnish?.[`${room.fi}:${room.name}`] || {};
+    const first = pref.first || [];
+    const groups = [...rule[1]].sort((a, b) => (first.indexOf(a[0][0]) + 1 || 99) - (first.indexOf(b[0][0]) + 1 || 99));
+    const orders = [groups];
     if (groups.length > 1) orders.push([groups[1], groups[0], ...groups.slice(2)]);
     let best = null;
+    const grid = floorGrid(room.fi), start = { blocked: grid.blocked, lost: grid.lost };
     for (const order of orders) {
+      grid.blocked = start.blocked; grid.lost = start.lost;
       const taken = [], placed = [], missed = [];
       let sofaSide = null, score = 0;
       for (const variants of order) {
         const kind = variants[0][0];
-        const sides = kind === 'tv' && sofaSide ? [OPPOSITE[sofaSide], 'back', 'front', 'left', 'right'] : ['back', 'left', 'right', 'front'];
+        const sides = pref.sides?.[kind] || (kind === 'tv' && sofaSide ? [OPPOSITE[sofaSide], 'back', 'front', 'left', 'right'] : ['back', 'left', 'right', 'front']);
         const got = placePiece(room, variants, sides, taken);
         if (!got) { missed.push(kind); continue; }
-        if (kind === 'sofa') sofaSide = got.side;
+        if (kind === 'sofa' || kind === 'sofaS') sofaSide = got.side;
         placed.push(got.g);
         score += PRIORITY[kind] || 1;
       }
-      if (!best || score > best.score) best = { score, placed, missed };
+      if (!best || score > best.score) best = { score, placed, missed, blocked: grid.blocked, lost: grid.lost };
     }
+    grid.blocked = best.blocked; grid.lost = best.lost;
     best.placed.forEach(g => room.g.userData.furnGroup.add(g));
     best.missed.forEach(k => skipped.push(`${['G', '1st', '2nd'][room.fi]} ${room.name}: ${k}`));
   }
@@ -900,6 +1048,8 @@ const OPTIONS = [
       cores: [[15.85, 30.13, 15.97, 36.74]], hole: [12.65, 30.13, 19.17, 39.96],
     },
     cabin: { r: [11.7, 25.4, W, D], door: ['left', 26.0, 29.3] },
+    // first-floor living room: dining table on the wall by the kitchen, TV down at the balcony end facing the sofa
+    furnish: { '1:LIVING ROOM': { first: ['dining', 'tv'], sides: { dining: ['back'], tv: ['right', 'front'] } } },
     spawn: [[5, 39.5], [6, 30], [6, 30], [5, 12]],
     cars: [[1.5, 25.5], [12.8, 14]],
     floors: [
