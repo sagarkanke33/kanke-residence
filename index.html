@@ -19,6 +19,8 @@
   #info { font-size:12px; margin:0 0 8px; }
   #legend { display:grid; grid-template-columns:1fr 1fr; gap:4px 8px; font-size:11px; margin-bottom:8px; }
   #legend span { display:flex; align-items:center; gap:3px; }
+  #timeRow { display:flex; flex-direction:column; gap:4px; font-size:12px; margin-bottom:8px; }
+  #timeRow input { width:100%; }
   #legend i { width:14px; height:14px; border-radius:3px; border:1px solid #0003; background-size:cover; flex:none; }
   .row { display:flex; flex-wrap:wrap; gap:6px; margin-bottom:8px; }
   button { font:inherit; font-size:12px; padding:6px 9px; border:1px solid var(--line); background:#fff; border-radius:6px; cursor:pointer; color:var(--ink); }
@@ -54,6 +56,19 @@
   <div class="row">
     <button id="modeEmpty">Without furniture</button>
     <button id="modeFurn">With furniture</button>
+  </div>
+  <h2>View</h2>
+  <div class="row">
+    <button id="viewSimple">Simple</button>
+    <button id="viewReal">Realistic</button>
+  </div>
+  <div class="row" id="doorRow" hidden>
+    <button id="doorsOpen">Doors open</button>
+    <button id="doorsClosed">Doors closed</button>
+  </div>
+  <div id="timeRow" hidden>
+    <label for="tod">Time of day: <b id="todLabel"></b></label>
+    <input type="range" id="tod" min="5.5" max="20.5" step="0.25">
   </div>
   <h2>Floor tile · ceiling colour</h2>
   <div id="legend"></div>
@@ -107,6 +122,9 @@ import { OrbitControls } from 'three/addons/controls/OrbitControls.js';
 import { CSS2DRenderer, CSS2DObject } from 'three/addons/renderers/CSS2DRenderer.js';
 import { GLTFExporter } from 'three/addons/exporters/GLTFExporter.js';
 import { PointerLockControls } from 'three/addons/controls/PointerLockControls.js';
+import { Sky } from 'three/addons/objects/Sky.js';
+import { RoundedBoxGeometry } from 'three/addons/geometries/RoundedBoxGeometry.js';
+import { mergeGeometries } from 'three/addons/utils/BufferGeometryUtils.js';
 
 // ---- Units: feet. Plan x = left→right, plan y = back(top of drawing)→front(road). Three: X=x, Z=y, Y=up.
 const W = 19.67, D = 40.5;          // building footprint
@@ -253,7 +271,9 @@ function wall(parent, lvl, [x1, y1, x2, y2], openings = [], { h = WH, mat = WALL
   const fi = Math.round(lvl / FH);
   const seg = (a, b, z1, z2, m = mat) => {
     if (b - a <= 0.01 || z2 - z1 <= 0.01) return;
-    if (z1 < 6) plan.walls[fi].push(alongX ? [a, y1, b, y2] : [x1, a, x2, b]);   // furniture keeps out of solid wall
+    const pr = alongX ? [a, y1, b, y2] : [x1, a, x2, b];
+    if (z1 < 6) plan.walls[fi].push(pr);   // furniture keeps out of solid wall
+    plan.boxes[fi].push({ r: pr, z1, z2, mat: m });
     const w = alongX ? box(parent, a, y1, b, y2, lvl + z1, lvl + z2, m) : box(parent, x1, a, x2, b, lvl + z1, lvl + z2, m);
     w.add(new THREE.LineSegments(new THREE.EdgesGeometry(w.geometry), M.edge));   // outline every wall block
   };
@@ -287,6 +307,8 @@ function wall(parent, lvl, [x1, y1, x2, y2], openings = [], { h = WH, mat = WALL
       sides: alongX ? [[(a + b) / 2, y1 - 1], [(a + b) / 2, y2 + 1]] : [[x1 - 1, (a + b) / 2], [x2 + 1, (a + b) / 2]],
     });
     if (WIN[type]) plan.wins[fi].push(alongX ? [a, y1 - 0.4, b, y2 + 0.4] : [x1 - 0.4, a, x2 + 0.4, b]);
+    if (WIN[type]) plan.winInfo[fi].push({ alongX, a, b, r: [x1, y1, x2, y2], sill: WIN[type][0], head: WIN[type][1] });
+    if (type === 'door' && h > DOOR_H) plan.doorInfo[fi].push({ alongX, a, b, r: [x1, y1, x2, y2] });
     if (type === 'door' && h > DOOR_H) {
       frame(a, a + 0.15, 0, DOOR_H, M.doorFrame, 0.06);
       frame(b - 0.15, b, 0, DOOR_H, M.doorFrame, 0.06);
@@ -335,6 +357,7 @@ function minusHole([x1, y1, x2, y2], [hx1, hy1, hx2, hy2]) {
 }
 function room(parent, floorIdx, lvl, [x1, y1, x2, y2], kind, name, size) {
   if (name) plan.rooms.push({ g: parent, fi: floorIdx, lvl, r: [x1, y1, x2, y2], name });
+  plan.allRooms.push({ fi: floorIdx, r: [x1, y1, x2, y2], kind, name: name || '' });
   // upper floors have no slab over the stairwell, so neither floor finish nor ceiling may span it
   const floorParts = floorIdx > 0 ? minusHole([x1, y1, x2, y2], stairHole) : [[x1, y1, x2, y2]];
   for (const [a, b, c, d] of floorParts) {
@@ -432,7 +455,9 @@ function car(parent, x, y) {   // parked nose-out, x/y = back-left corner in fee
 // Furniture ("With furniture" mode). Standard Indian sizes in feet. Each piece is built in its own frame:
 // width along the wall (x), depth out from the wall (z, back against the wall at z = 0), height up (y).
 // =====================================================================================
-const newPlan = () => ({ walls: [[], [], [], []], doors: [[], [], [], []], wins: [[], [], [], []], rooms: [], furn: [], grids: [] });
+const four = () => [[], [], [], []];
+const newPlan = () => ({ walls: four(), doors: four(), wins: four(), rooms: [], furn: [], grids: [],
+  boxes: four(), winInfo: four(), doorInfo: four(), fps: four(), allRooms: [] });
 
 // ---- Walkability. Each storey is rasterised into 3" cells. Walls are padded by 6" and furniture by 11"
 // (half a person's width plus elbow room), so any path left open is about 1'6" beside a wall and 2' between
@@ -491,8 +516,12 @@ const FM = Object.fromEntries(Object.entries({
 }).map(([k, c]) => [k, new THREE.MeshStandardMaterial({
   color: c, roughness: k === 'mirror' || k === 'steel' ? 0.25 : 0.75, metalness: k === 'steel' ? 0.6 : 0, ...clip,
 })]));
+const SOFT = new Set([FM.fabric, FM.cushion, FM.sheet, FM.pillow, FM.blanket]);
 function lb(g, x1, z1, x2, z2, y1, y2, mat) {
-  const m = new THREE.Mesh(new THREE.BoxGeometry(x2 - x1, y2 - y1, z2 - z1), mat);
+  // upholstery gets plump rounded edges, everything else a slightly eased edge, as real furniture has
+  const w = x2 - x1, h = y2 - y1, d = z2 - z1, soft = SOFT.has(mat);
+  const r = Math.min(soft ? 0.15 : 0.03, Math.min(w, h, d) * 0.45);
+  const m = new THREE.Mesh(r > 0.004 ? new RoundedBoxGeometry(w, h, d, soft ? 4 : 2, r) : new THREE.BoxGeometry(w, h, d), mat);
   m.position.set((x1 + x2) / 2, (y1 + y2) / 2, (z1 + z2) / 2);
   m.castShadow = m.receiveShadow = true;
   m.userData.furn = true;
@@ -513,10 +542,11 @@ function bedAt(g, x, w) {
   for (let i = 0; i < n; i++) lb(g, x + 0.25 + i * (pw + 0.15), 0.45, x + 0.25 + i * (pw + 0.15) + pw, 1.5, 1.75, 2.1, FM.pillow);
   lb(g, x + 0.05, 3.0, x + w - 0.05, 6.45, 1.75, 1.83, FM.blanket);
 }
-function sofaBody(g, w) {   // 3' deep, seat at 1'4", back at 2'9"
-  lb(g, 0, 0, w, 0.8, 0, 2.75, FM.fabric);
-  lb(g, 0, 0.8, w, 3, 0, 1.3, FM.fabric);
-  lb(g, 0, 0.8, 0.55, 3, 0, 2.1, FM.fabric); lb(g, w - 0.55, 0.8, w, 3, 0, 2.1, FM.fabric);
+function sofaBody(g, w) {   // 3' deep on 4" legs, seat at 1'4", back at 2'9"
+  for (const [a, b] of [[0.15, 0.15], [w - 0.35, 0.15], [0.15, 2.65], [w - 0.35, 2.65]]) lb(g, a, b, a + 0.2, b + 0.2, 0, 0.35, FM.black);
+  lb(g, 0, 0, w, 0.8, 0.35, 2.75, FM.fabric);
+  lb(g, 0, 0.8, w, 3, 0.35, 1.3, FM.fabric);
+  lb(g, 0, 0.8, 0.55, 3, 0.35, 2.1, FM.fabric); lb(g, w - 0.55, 0.8, w, 3, 0.35, 2.1, FM.fabric);
   lb(g, 0.55, 0.8, w - 0.55, 2.95, 1.3, 1.55, FM.cushion);
   lb(g, 0.55, 0.8, w - 0.55, 1.3, 1.55, 2.5, FM.cushion);
 }
@@ -713,6 +743,7 @@ function placePiece(room, variants, sides, taken) {
         g.position.set(side === 'back' ? t : side === 'front' ? t + p.w : side === 'left' ? x1 : x2, room.lvl + 0.04,
           side === 'back' ? y1 : side === 'front' ? y2 : side === 'left' ? t + p.w : t);
         taken.push({ fp, cz });
+        plan.fps[room.fi].push(fp);
         g.userData.piece = { kind, size, side, fp };
         return { g, side, kind };
       }
@@ -1172,7 +1203,15 @@ function build(i) {
     floors.push(g);
   });
   floors.push(terrace(o));
+  {   // 1000 L water tank on the stair cabin roof (realistic view only)
+    const [cx1, cy1, cx2, cy2] = o.cabin.r;
+    const tank = new THREE.Mesh(new THREE.CylinderGeometry(1.8, 1.8, 4.3, 24), new THREE.MeshStandardMaterial({ color: 0x1d1f22, roughness: 0.6 }));
+    tank.position.set((cx1 + cx2) / 2, 3 * FH + 8.5 + 2.15, (cy1 + cy2) / 2);
+    tank.castShadow = true; tank.userData.real = true;
+    floors[3].add(tank);
+  }
   window.__furnSkipped = furnish();   // pieces that did not fit, for checking
+  realDetails();
   plan.furn.forEach(f => f.visible = furnOn);
   floors.forEach(f => house.add(f));
   document.getElementById('info').textContent = `OPT 0${i + 1} · Total built-up G+2: ${o.area} sq.ft`;
@@ -1188,6 +1227,334 @@ const site = new THREE.Mesh(new THREE.PlaneGeometry(200, 200), M.grass);
 site.rotation.x = -Math.PI / 2; site.position.set(W / 2, -0.5, D / 2); site.receiveShadow = true;
 root.add(site);
 box(root, -60, D + 3, W + 60, D + 25, -0.49, -0.45, M.road);
+
+// =====================================================================================
+// Realistic view: a sky with the real sun over Pune for today's date, sky reflections on glass, marble
+// and steel, filmic tone mapping, textured paint / wood / fabric, a lit interior at night, and outdoor details.
+// =====================================================================================
+const realGroup = new THREE.Group();   // outdoor details shown only in the realistic view
+root.add(realGroup);
+{
+  const kerb = new THREE.MeshStandardMaterial({ color: 0xb9b5ac, roughness: 0.9 });
+  const paint = new THREE.MeshStandardMaterial({ color: 0xf1f1ea, roughness: 0.6 });
+  box(realGroup, -60, D, W + 60, D + 3, -0.5, -0.3, kerb);                                  // footpath
+  for (let x = -58; x < W + 60; x += 8) box(realGroup, x, D + 13.85, x + 4, D + 14.15, -0.45, -0.43, paint);   // centre line
+  const bark = new THREE.MeshStandardMaterial({ color: 0x6b4a2e, roughness: 1 });
+  const leaves = new THREE.MeshStandardMaterial({ color: 0x4f7f3a, roughness: 0.9 });
+  for (const [x, z, s] of [[-9, 6, 1.1], [-10, 27, 1.3], [W + 9, 12, 1.2], [W + 10, 33, 1], [W / 2 - 6, -10, 1.25], [W / 2 + 7, -11, 1]]) {
+    const trunk = new THREE.Mesh(new THREE.CylinderGeometry(0.5 * s, 0.7 * s, 9 * s, 10), bark);
+    trunk.position.set(x, -0.5 + 4.5 * s, z);
+    realGroup.add(trunk);
+    for (const [dx, dy, dz, r] of [[0, 11, 0, 4.2], [2.2, 9.5, 1, 3], [-2, 10, -1.2, 3.2]]) {
+      const c = new THREE.Mesh(new THREE.IcosahedronGeometry(r * s, 1), leaves);
+      c.position.set(x + dx * s, -0.5 + dy * s, z + dz * s);
+      realGroup.add(c);
+    }
+  }
+  realGroup.traverse(o => { if (o.isMesh) { o.castShadow = o.receiveShadow = true; o.userData.decor = true; } });
+}
+
+const sky = new Sky(), skyForEnv = new Sky(), skyScene = new THREE.Scene();
+for (const sk of [sky, skyForEnv]) {
+  sk.scale.setScalar(1500);
+  Object.assign(sk.material.uniforms.turbidity, { value: 3.5 });
+  sk.material.uniforms.rayleigh.value = 2.6;   // clear, deep-blue daytime sky
+  sk.material.uniforms.mieCoefficient.value = 0.005;
+  sk.material.uniforms.mieDirectionalG.value = 0.8;
+}
+skyScene.add(skyForEnv);
+sky.visible = false;
+scene.add(sky);
+const pmrem = new THREE.PMREMGenerator(renderer);
+let envRT = null;
+
+// Sun position for Pune (18.52°N, 73.86°E) at a given clock time (IST) today.
+const DEG = Math.PI / 180;
+function sunAt(hour, date = new Date()) {
+  const doy = Math.floor((date - new Date(date.getFullYear(), 0, 0)) / 864e5);
+  const decl = 23.44 * DEG * Math.sin(2 * Math.PI * (284 + doy) / 365);
+  const lat = 18.52 * DEG, H = (hour + (73.86 - 82.5) / 15 - 12) * 15 * DEG;   // IST is set for 82.5°E
+  const el = Math.asin(Math.sin(lat) * Math.sin(decl) + Math.cos(lat) * Math.cos(decl) * Math.cos(H));
+  const az = Math.atan2(-Math.sin(H), Math.tan(decl) * Math.cos(lat) - Math.sin(lat) * Math.cos(H));   // from north, clockwise
+  // the plan's compass: right of the drawing (+x) is North, the road side (+z) is East
+  return { el, dir: new THREE.Vector3(Math.cos(el) * Math.cos(az), Math.sin(el), Math.cos(el) * Math.sin(az)) };
+}
+
+// fine surface detail, multiplied over each material's own colour
+function grain(draw) {
+  const c = document.createElement('canvas');
+  c.width = c.height = 256;
+  draw(c.getContext('2d'), 256);
+  const t = new THREE.CanvasTexture(c);
+  t.wrapS = t.wrapT = THREE.RepeatWrapping;
+  t.colorSpace = THREE.SRGBColorSpace;
+  return t;
+}
+const plaster = grain((ctx, s) => {
+  ctx.fillStyle = '#f4f4f4'; ctx.fillRect(0, 0, s, s);
+  for (let i = 0; i < 2500; i++) { const v = 225 + Math.random() * 30 | 0; ctx.fillStyle = `rgb(${v},${v},${v})`; ctx.fillRect(Math.random() * s, Math.random() * s, 2, 2); }
+});
+const woodGrain = grain((ctx, s) => {
+  ctx.fillStyle = '#eeeeee'; ctx.fillRect(0, 0, s, s);
+  for (let y = 0; y < s; y += 3) { const v = 200 + Math.sin(y * 0.21) * 25 + Math.random() * 20 | 0; ctx.fillStyle = `rgb(${v},${v},${v})`; ctx.fillRect(0, y, s, 2); }
+});
+const rugWeave = grain((ctx, s) => {   // simple dhurrie pattern
+  ctx.fillStyle = '#f3e7d6'; ctx.fillRect(0, 0, s, s);
+  ctx.fillStyle = '#7d3b2c'; ctx.fillRect(12, 12, s - 24, s - 24);
+  ctx.fillStyle = '#e9c98f'; ctx.fillRect(28, 28, s - 56, s - 56);
+  ctx.fillStyle = '#2f4f6b';
+  for (let i = 0; i < 6; i++) for (let j = 0; j < 6; j++) if ((i + j) % 2 === 0) ctx.fillRect(40 + i * 30, 40 + j * 30, 18, 18);
+});
+const weave = grain((ctx, s) => {
+  ctx.fillStyle = '#e6e6e6'; ctx.fillRect(0, 0, s, s);
+  ctx.fillStyle = '#cfcfcf';
+  for (let i = 0; i < s; i += 4) { ctx.fillRect(i, 0, 1, s); ctx.fillRect(0, i, s, 1); }
+});
+const detailed = [
+  ...new Set([...WALL, ...EXT]).values(),
+].map(m => [m, plaster]).concat([[FM.wood, woodGrain], [FM.oak, woodGrain], [FM.rack, woodGrain], [FM.fabric, weave], [FM.cushion, weave], [FM.rug, rugWeave]]);
+
+let realistic = false, hour = 10, envDirty = true;
+try { realistic = localStorage.getItem('realistic') === '1'; hour = +(localStorage.getItem('hour') || 10); } catch {}
+function applyLighting() {
+  const { el, dir } = sunAt(hour);
+  const day = Math.max(0, Math.min(1, (el / DEG + 2) / 10));   // 0 at night, 1 once the sun is 8° up
+  const night = realistic && day < 0.05;
+  if (realistic) {
+    sky.visible = true;
+    scene.background = null;
+    for (const sk of [sky, skyForEnv]) sk.material.uniforms.sunPosition.value.copy(dir);
+    if (envDirty) { envRT?.dispose(); envRT = pmrem.fromScene(skyScene); envDirty = false; }
+    scene.environment = envRT.texture;
+    renderer.toneMapping = THREE.ACESFilmicToneMapping;
+    renderer.toneMappingExposure = 0.6;
+    sun.position.copy(dir).multiplyScalar(120);
+    sun.intensity = 3.4 * day;
+    sun.color.setRGB(1, 0.72 + 0.26 * day, 0.5 + 0.42 * day);   // warmer near sunrise and sunset
+  } else {
+    sky.visible = false;
+    scene.background = new THREE.Color(0xdfe7ee);
+    scene.environment = null;
+    renderer.toneMapping = THREE.NoToneMapping;
+    sun.position.set(60, 100, 50);
+    sun.intensity = 1.6;
+    sun.color.set(0xffffff);
+  }
+  hemi.intensity = walking ? (realistic ? 0.9 + 0.5 * day : 1.6) : realistic ? 0.12 + 0.45 * day : 1.1;
+  hemi.groundColor.set(walking ? 0xe8e2d6 : 0x8a8f7a);   // light the white ceilings from below while walking
+  // after dark the rooms are lit: ceilings glow and the windows shine warm from outside
+  Object.values(ceilMats).forEach(m => m.emissiveIntensity = night ? 1.1 : 0.45);
+  M.glass.emissive.set(night ? 0xffb35c : 0x000000);
+  M.glass.emissiveIntensity = night ? 0.7 : 0;
+  M.glass.metalness = realistic ? 0.6 : 0.2;
+  realGroup.visible = realistic;
+  house.traverse(o => { if (o.userData.real) o.visible = realistic; });
+  for (const [m, tex] of detailed) if ((m.map === tex) !== realistic) { m.map = realistic ? tex : null; m.needsUpdate = true; }
+  // glossy screens and true mirrors in the realistic view; lights switch on after dark
+  FM.mirror.metalness = realistic ? 1 : 0; FM.mirror.roughness = realistic ? 0.04 : 0.25;
+  FM.black.roughness = realistic ? 0.2 : 0.75; FM.black.metalness = realistic ? 0.3 : 0;
+  R.panel.emissiveIntensity = night ? 3 : 0.35;
+}
+// ---- Realistic interior: paint and tiles per room, skirting, curtains, ceiling fans and lights, open doors.
+const realMat = (color, map, rough = 0.9) => new THREE.MeshStandardMaterial({ color, map, roughness: rough, ...clip });
+const tileTex = (base, grout, w, h) => grain((ctx, s) => {   // one texture = 2' x 2' of wall tiles
+  ctx.fillStyle = grout; ctx.fillRect(0, 0, s, s);
+  const tw = s / (2 / w), th = s / (2 / h);
+  for (let y = 0, row = 0; y < s; y += th, row++) for (let x = -(row % 2) * tw / 2; x < s; x += tw) {
+    ctx.fillStyle = base; ctx.fillRect(x + 2, y + 2, tw - 4, th - 4);
+  }
+});
+const curtainTex = grain((ctx, s) => {   // vertical folds
+  for (let x = 0; x < s; x++) { const v = 205 + 45 * Math.sin(x / s * Math.PI * 8) | 0; ctx.fillStyle = `rgb(${v},${v},${v})`; ctx.fillRect(x, 0, 1, s); }
+});
+const R = {
+  // paint shades are set deeper than the target colour: the filmic tone mapping and sky light lift them
+  blue: realMat(0x8fb0d0, plaster), sage: realMat(0x9fbf8c, plaster), beige: realMat(0xdcb98a, plaster),
+  lobby: realMat(0xb9ae9e, plaster), park: realMat(0xb8b0a2, plaster), balcony: realMat(0xd8b080, plaster),
+  kitTile: realMat(0xffffff, tileTex('#eed9b3', '#b9a585', 1, 0.5), 0.35),
+  wetTile: realMat(0xffffff, tileTex('#e4eef3', '#8fa6b3', 1, 1.5), 0.3),
+  skirting: realMat(0x6e5440, null, 0.6),
+  curtain: { bed: realMat(0x6f86ad, curtainTex, 1), master: realMat(0x7f9468, curtainTex, 1), liv: realMat(0xa8714a, curtainTex, 1) },
+  rod: realMat(0x9aa0a6, null, 0.3),
+  panel: new THREE.MeshStandardMaterial({ color: 0xffffff, emissive: 0xfff1d6, emissiveIntensity: 0.35, ...clip }),
+  fanBody: realMat(0xf2f2ef, null, 0.5), fanBlade: realMat(0x8b6a4a, null, 0.6),
+  door: realMat(0x8a5a33, woodGrain, 0.6),
+};
+const TILE_SIZE = new Map([[R.kitTile, 2], [R.wetTile, 2]]);
+function paintFor(room) {
+  if (room.kind === 'wet') return R.wetTile;
+  if (room.kind === 'kit') return R.kitTile;
+  if (room.kind === 'bed') return /^M/.test(room.name) ? R.sage : R.blue;
+  return { bal: R.balcony, lobby: R.lobby, park: R.park }[room.kind] || R.beige;
+}
+const roomAt = (fi, x, y) => plan.allRooms
+  .filter(r => r.fi === fi && x >= r.r[0] - 0.05 && x <= r.r[2] + 0.05 && y >= r.r[1] - 0.05 && y <= r.r[3] + 0.05)
+  .sort((p, q) => area(p.r) - area(q.r))[0];
+function slab3(x1, y1, x2, y2, z1, z2) {   // a box as geometry, in plan coordinates
+  const g = new THREE.BoxGeometry(x2 - x1, z2 - z1, y2 - y1);
+  g.translate((x1 + x2) / 2, (z1 + z2) / 2, (y1 + y2) / 2);
+  return g;
+}
+let doorPivots = [], doorsOpen = true;
+try { doorsOpen = localStorage.getItem('doorsOpen') !== '0'; } catch {}
+function realDetails() {
+  doorPivots = [];
+  for (let fi = 0; fi < 3; fi++) {
+    const lvl = fi * FH, grp = new THREE.Group(), byMat = new Map();
+    grp.userData.real = true;
+    floors[fi].add(grp);
+    const add = (mat, geo) => (byMat.get(mat) || byMat.set(mat, []).get(mat)).push(geo);
+    // 1. paint / tile the face of every wall block that lines a room (named rooms first, so they win)
+    const covered = new Map();
+    const rooms = plan.allRooms.filter(r => r.fi === fi).sort((p, q) => (q.name ? 1 : 0) - (p.name ? 1 : 0));
+    for (const room of rooms) {
+      const [x1, y1, x2, y2] = room.r, paint = paintFor(room);
+      const skirt = !['wet', 'kit', 'park'].includes(room.kind);
+      plan.boxes[fi].forEach((w, wi) => {
+        if (w.z2 - w.z1 < 0.05) return;
+        const [wx1, wy1, wx2, wy2] = w.r;
+        const faces = [
+          ['b', Math.abs(wy2 - y1) < 0.35, x1, x2, wx1, wx2, (a, c, t) => [a, wy2, c, wy2 + t]],
+          ['f', Math.abs(wy1 - y2) < 0.35, x1, x2, wx1, wx2, (a, c, t) => [a, wy1 - t, c, wy1]],
+          ['l', Math.abs(wx2 - x1) < 0.35, y1, y2, wy1, wy2, (a, c, t) => [wx2, a, wx2 + t, c]],
+          ['r', Math.abs(wx1 - x2) < 0.35, y1, y2, wy1, wy2, (a, c, t) => [wx1 - t, a, wx1, c]],
+        ];
+        for (const [f, near, lo, hi, wlo, whi, rect] of faces) {
+          if (!near) continue;
+          let a = Math.max(lo, wlo), c = Math.min(hi, whi);
+          const key = wi + f, done = covered.get(key) || [];
+          for (const [ca, cc] of done) { if (ca <= a + 0.01 && cc > a) a = cc; if (cc >= c - 0.01 && ca < c) c = ca; }
+          if (c - a < 0.05) continue;
+          done.push([a, c]); covered.set(key, done);
+          const z2 = Math.min(w.z2, WH - 0.04);
+          add(paint, slab3(...rect(a, c, 0.03), lvl + w.z1, lvl + z2));
+          if (skirt && w.z1 < 0.01) add(R.skirting, slab3(...rect(a, c, 0.07), lvl, lvl + 0.33));
+        }
+      });
+    }
+    // 2. curtains on bedroom and living-room windows, on whichever side the room is
+    for (const { alongX, a, b, r: [x1, y1, x2, y2], sill, head } of plan.winInfo[fi]) {
+      for (const sgn of [-1, 1]) {
+        const face = alongX ? (sgn < 0 ? y1 : y2) : (sgn < 0 ? x1 : x2);
+        const room = alongX ? roomAt(fi, (a + b) / 2, face + sgn * 0.8) : roomAt(fi, face + sgn * 0.8, (a + b) / 2);
+        if (!room || !['bed', 'liv'].includes(room.kind) || !room.name) continue;
+        const mat = room.kind === 'liv' ? R.curtain.liv : /^M/.test(room.name) ? R.curtain.master : R.curtain.bed;
+        const top = Math.min(WH - 0.2, head + 0.6), bottom = sill <= 3 ? 0.2 : sill - 0.4;
+        const depth = (t1, t2) => [face + sgn * t1, face + sgn * t2].sort((p, q) => p - q);
+        const span = (p, q, t1, t2) => { const [d1, d2] = depth(t1, t2); return alongX ? [p, d1, q, d2] : [d1, p, d2, q]; };
+        add(R.rod, slab3(...span(a - 0.5, b + 0.5, 0.15, 0.22), lvl + top, lvl + top + 0.07));
+        for (const [p, q] of [[a - 0.9, a + 0.3], [b - 0.3, b + 0.9]]) {
+          const r = span(p, q, 0.06, 0.24);
+          if (plan.fps[fi].some(fp => overlaps(r, fp, 0.01))) continue;   // don't hang a curtain through furniture
+          if (plan.walls[fi].some(wr => overlaps(r, wr, 0.01))) continue;
+          add(mat, slab3(...r, lvl + bottom, lvl + top));
+        }
+      }
+    }
+    // 3. ceiling fans in bedrooms and living rooms, a flat light panel elsewhere
+    for (const room of plan.allRooms.filter(r => r.fi === fi && r.name && r.kind !== 'park')) {
+      const cx = (room.r[0] + room.r[2]) / 2, cy = (room.r[1] + room.r[3]) / 2, top = lvl + WH;
+      if (['bed', 'liv'].includes(room.kind) && area(room.r) > 50) {
+        add(R.fanBody, slab3(cx - 0.05, cy - 0.05, cx + 0.05, cy + 0.05, top - 1.1, top));
+        add(R.fanBody, slab3(cx - 0.35, cy - 0.35, cx + 0.35, cy + 0.35, top - 1.4, top - 1.1));
+        for (let k = 0; k < 3; k++) {
+          const blade = slab3(0.3, -0.17, 2.0, 0.17, 0, 0.04);
+          blade.rotateY(k * 2 * Math.PI / 3 + 0.4); blade.translate(cx, top - 1.3, cy);
+          add(R.fanBlade, blade);
+        }
+      } else {
+        add(R.panel, slab3(cx - 0.6, cy - 0.6, cx + 0.6, cy + 0.6, top - 0.1, top - 0.03));
+      }
+    }
+    for (const [mat, geos] of byMat) {
+      const geo = mergeGeometries(geos);
+      const S = TILE_SIZE.get(mat) || 4, pos = geo.attributes.position, uv = geo.attributes.uv;
+      for (let k = 0; k < pos.count; k++) uv.setXY(k, (pos.getX(k) + pos.getZ(k)) / S, pos.getY(k) / S);   // real-size tiles and grain
+      const mesh = new THREE.Mesh(geo, mat);
+      mesh.receiveShadow = true; mesh.castShadow = mat.map === curtainTex || mat === R.fanBlade;
+      mesh.userData.decor = true;
+      grp.add(mesh);
+    }
+    // 4. doors standing open at 90°, swinging into the room they belong to and clear of furniture
+    for (const d of plan.doorInfo[fi]) {
+      const { alongX, a, b, r: [x1, y1, x2, y2] } = d, lw = b - a - 0.3;
+      if (lw < 1) continue;
+      let best = null;
+      for (const sgn of [-1, 1]) for (const atA of [true, false]) {
+        const face = alongX ? (sgn < 0 ? y1 : y2) : (sgn < 0 ? x1 : x2);
+        const t0 = atA ? a + 0.15 : b - 0.27, [d1, d2] = [face, face + sgn * lw].sort((p, q) => p - q);
+        const r = alongX ? [t0, d1, t0 + 0.12, d2] : [d1, t0, d2, t0 + 0.12];
+        if (plan.fps[fi].some(fp => overlaps(r, fp, 0.02)) || plan.walls[fi].some(wr => overlaps(r, wr, 0.02))) continue;
+        // the open leaf must not cut anyone off (same walkway test as the furniture)
+        const grid = floorGrid(fi), trial = grid.blocked.slice();
+        markRect(trial, r, 0.3);
+        const { lost } = reach(grid, trial);
+        if (lost - grid.lost > LOST_LIMIT) continue;
+        const room = roomAt(fi, (r[0] + r[2]) / 2, (r[1] + r[3]) / 2);
+        const score = room ? ({ bed: 3, wet: 2, kit: 1, liv: 1, bal: 0, lobby: -2, park: -2 }[room.kind] ?? 0) : -5;
+        if (!best || score > best.score) best = { score, r, atA, sgn, trial, lost };
+      }
+      if (!best) continue;
+      floorGrid(fi).blocked = best.trial; floorGrid(fi).lost = best.lost;
+      // hinged leaf: closed it fills the doorway; open it turns 90° into the chosen room
+      const dir = best.atA ? 1 : -1, H = DOOR_H - 0.19;
+      const pivot = new THREE.Group();
+      pivot.position.set(alongX ? (best.atA ? a + 0.15 : b - 0.15) : (x1 + x2) / 2, lvl + 0.02, alongX ? (y1 + y2) / 2 : (best.atA ? a + 0.15 : b - 0.15));
+      const leafGeo = alongX ? new THREE.BoxGeometry(lw, H, 0.12) : new THREE.BoxGeometry(0.12, H, lw);
+      leafGeo.translate(alongX ? dir * lw / 2 : 0, H / 2, alongX ? 0 : dir * lw / 2);
+      const leaf = new THREE.Mesh(leafGeo, R.door);
+      leaf.castShadow = leaf.receiveShadow = true;
+      leaf.userData.realOnly = leaf.userData.leaf = true;   // solid in walk mode when the doors are left open
+      pivot.add(leaf);
+      const handle = new THREE.Mesh(alongX ? new THREE.BoxGeometry(0.15, 0.15, 0.32) : new THREE.BoxGeometry(0.32, 0.15, 0.15), FM.steel);
+      handle.position.set(alongX ? dir * (lw - 0.25) : 0, 3.25, alongX ? 0 : dir * (lw - 0.25));
+      handle.userData.decor = true;
+      pivot.add(handle);
+      pivot.userData.openAngle = (alongX ? -1 : 1) * best.sgn * dir * Math.PI / 2;
+      pivot.userData.lvl = lvl;
+      pivot.rotation.y = doorsOpen ? pivot.userData.openAngle : 0;
+      doorPivots.push(pivot);
+      grp.add(pivot);
+    }
+  }
+}
+function setDoors(open) {
+  doorsOpen = open;
+  document.getElementById('doorsOpen').classList.toggle('on', open);
+  document.getElementById('doorsClosed').classList.toggle('on', !open);
+  doorPivots.forEach(p => p.rotation.y = open ? p.userData.openAngle : 0);
+  obstacles = []; walkables = [];
+  if (walking) buildCollision();
+  try { localStorage.setItem('doorsOpen', open ? '1' : '0'); } catch {}
+}
+document.getElementById('doorsOpen').onclick = () => setDoors(true);
+document.getElementById('doorsClosed').onclick = () => setDoors(false);
+function setRealistic(on) {
+  realistic = on;
+  document.getElementById('doorRow').hidden = !on;
+  obstacles = []; walkables = [];   // open doors only exist in the realistic view
+  if (walking) buildCollision();
+  document.getElementById('viewSimple').classList.toggle('on', !on);
+  document.getElementById('viewReal').classList.toggle('on', on);
+  document.getElementById('timeRow').hidden = !on;
+  envDirty = true;
+  applyLighting();
+  try { localStorage.setItem('realistic', on ? '1' : '0'); } catch {}
+}
+function showHour() {
+  const h = Math.floor(hour), m = Math.round((hour - h) * 60), sunUp = sunAt(hour).el > 0;
+  document.getElementById('todLabel').textContent =
+    `${(h + 11) % 12 + 1}:${String(m).padStart(2, '0')} ${h < 12 ? 'AM' : 'PM'}${sunUp ? '' : ' · night'}`;
+}
+document.getElementById('viewSimple').onclick = () => setRealistic(false);
+document.getElementById('viewReal').onclick = () => setRealistic(true);
+const tod = document.getElementById('tod');
+tod.value = hour;
+tod.oninput = () => {
+  hour = +tod.value; envDirty = true; showHour(); applyLighting();
+  try { localStorage.setItem('hour', String(hour)); } catch {}
+};
+showHour();
 
 // ---- UI
 function setFurniture(on) {
@@ -1244,8 +1611,7 @@ function apply() {
     l.position.y = l.userData.lvl + (walking ? 6.4 : 0.5);   // overhead signs while walking
   }));
   lamp.visible = walking;
-  hemi.intensity = walking ? 1.6 : 1.1;
-  hemi.groundColor.set(walking ? 0xe8e2d6 : 0x8a8f7a);   // light the white ceilings from below
+  applyLighting();
   // dollhouse: slice walls 4.5' above the selected floor so rooms are visible from above
   cutPlane.constant = cut && !walking && top < 3 ? top * FH + 4.5 : 1e4;
 }
@@ -1347,7 +1713,7 @@ function buildCollision() {
   obstacles = []; walkables = [];
   root.updateMatrixWorld(true);
   root.traverse(o => {
-    if (!o.isMesh || o === site || o.userData.decor || (o.userData.furn && !furnOn)) return;
+    if (!o.isMesh || o === site || o.userData.decor || (o.userData.furn && !furnOn) || (o.userData.realOnly && !realistic) || (o.userData.leaf && !doorsOpen)) return;
     obstacles.push(new THREE.Box3().setFromObject(o));
     if (o.material !== M.glass) walkables.push(o);
   });
@@ -1365,6 +1731,7 @@ function enterWalk() {
 function exitWalk() {
   if (!walking) return;
   walking = false; controls.enabled = true;
+  if (realistic && !doorsOpen) doorPivots.forEach(p => p.rotation.y = 0);   // doors opened on approach shut again
   stick.x = stick.y = 0;
   setCollapsed(panelWasCollapsed, false);
   document.getElementById('hint').style.display = 'none'; document.body.classList.remove('walking');
@@ -1427,6 +1794,8 @@ addEventListener('keyup', e => keys[e.code] = false);
 
 build(0);
 setFurniture(furnOn);
+setRealistic(realistic);
+setDoors(doorsOpen);
 window.__3dReady = true;
 document.getElementById('bootError').style.display = 'none';   // in case the slow-start notice already appeared
 
@@ -1438,7 +1807,17 @@ const clock = new THREE.Clock();
 renderer.setAnimationLoop(() => {
   const dt = Math.min(clock.getDelta(), 0.05);
   if (walking) walk(dt);
-  else {
+  if (walking && realistic && !doorsOpen) {
+    // with the doors shut, each one swings open as you walk up to it and closes again behind you
+    const v = new THREE.Vector3();
+    for (const p of doorPivots) {
+      p.getWorldPosition(v);
+      const near = Math.abs(feet - p.userData.lvl) < 3 && Math.hypot(v.x - camera.position.x, v.z - camera.position.z) < 4;
+      const target = near ? p.userData.openAngle : 0;
+      p.rotation.y += (target - p.rotation.y) * Math.min(1, dt * 6);
+    }
+  }
+  if (!walking) {
     if (focus) {
       controls.target.lerp(focus.target, 0.1);
       camera.position.lerp(focus.pos, 0.1);
