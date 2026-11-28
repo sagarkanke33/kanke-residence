@@ -50,6 +50,11 @@
   <h2>Design option</h2>
   <div class="row" id="options"></div>
   <div id="info"></div>
+  <h2>Mode</h2>
+  <div class="row">
+    <button id="modeEmpty">Without furniture</button>
+    <button id="modeFurn">With furniture</button>
+  </div>
   <h2>Floor tile · ceiling colour</h2>
   <div id="legend"></div>
   <h2>Floor</h2>
@@ -245,8 +250,10 @@ function box(parent, x1, y1, x2, y2, z1, z2, mat) {
 function wall(parent, lvl, [x1, y1, x2, y2], openings = [], { h = WH, mat = WALL } = {}) {
   const alongX = (x2 - x1) >= (y2 - y1);
   const [s, e] = alongX ? [x1, x2] : [y1, y2];
+  const fi = Math.round(lvl / FH);
   const seg = (a, b, z1, z2, m = mat) => {
     if (b - a <= 0.01 || z2 - z1 <= 0.01) return;
+    if (z1 < 6) plan.walls[fi].push(alongX ? [a, y1, b, y2] : [x1, a, x2, b]);   // furniture keeps out of solid wall
     const w = alongX ? box(parent, a, y1, b, y2, lvl + z1, lvl + z2, m) : box(parent, x1, a, x2, b, lvl + z1, lvl + z2, m);
     w.add(new THREE.LineSegments(new THREE.EdgesGeometry(w.geometry), M.edge));   // outline every wall block
   };
@@ -269,6 +276,11 @@ function wall(parent, lvl, [x1, y1, x2, y2], openings = [], { h = WH, mat = WALL
       frame(a, a + 0.12, sill, head, M.winFrame, 0.04);
       frame(b - 0.12, b, sill, head, M.winFrame, 0.04);
     }
+    // keep the door's swing clear on both sides (as deep as the door is wide, 2'6" for open passages),
+    // and note windows so tall furniture avoids them
+    const swing = type === 'door' ? Math.min(3, b - a) : 2.5;
+    if (type === 'door' || type === 'op') plan.doors[fi].push(alongX ? [a, y1 - swing, b, y2 + swing] : [x1 - swing, a, x2 + swing, b]);
+    if (WIN[type]) plan.wins[fi].push(alongX ? [a, y1 - 0.4, b, y2 + 0.4] : [x1 - 0.4, a, x2 + 0.4, b]);
     if (type === 'door' && h > DOOR_H) {
       frame(a, a + 0.15, 0, DOOR_H, M.doorFrame, 0.06);
       frame(b - 0.15, b, 0, DOOR_H, M.doorFrame, 0.06);
@@ -316,6 +328,7 @@ function minusHole([x1, y1, x2, y2], [hx1, hy1, hx2, hy2]) {
     .filter(([a, b, c, d]) => c - a > 0.01 && d - b > 0.01);
 }
 function room(parent, floorIdx, lvl, [x1, y1, x2, y2], kind, name, size) {
+  if (name) plan.rooms.push({ g: parent, fi: floorIdx, lvl, r: [x1, y1, x2, y2], name });
   // upper floors have no slab over the stairwell, so neither floor finish nor ceiling may span it
   const floorParts = floorIdx > 0 ? minusHole([x1, y1, x2, y2], stairHole) : [[x1, y1, x2, y2]];
   for (const [a, b, c, d] of floorParts) {
@@ -401,6 +414,227 @@ function terrace(o) {
 function car(parent, x, y) {   // parked nose-out, x/y = back-left corner in feet
   box(parent, x, y, x + 5.7, y + 13.5, 0.8, 3.2, M.car);
   box(parent, x + 0.5, y + 3, x + 5.2, y + 9.5, 3.2, 4.6, M.glass);
+}
+
+// =====================================================================================
+// Furniture ("With furniture" mode). Standard Indian sizes in feet. Each piece is built in its own frame:
+// width along the wall (x), depth out from the wall (z, back against the wall at z = 0), height up (y).
+// =====================================================================================
+const newPlan = () => ({ walls: [[], [], [], []], doors: [[], [], [], []], wins: [[], [], [], []], rooms: [], furn: [] });
+let plan = newPlan();
+const FM = Object.fromEntries(Object.entries({
+  wood: 0x7a4a26, oak: 0xb98a56, sheet: 0xeef2f6, blanket: 0x8e3b52, pillow: 0xffffff, fabric: 0x35657f, cushion: 0x5f8eaa,
+  rug: 0xb9704f, granite: 0x2c2c30, cabinet: 0x6f8796, steel: 0xb9bec4, black: 0x16171a, ceramic: 0xf5f5f2,
+  mirror: 0xa9c6d6, leaf: 0x3f8b45, pot: 0xb5603a, appliance: 0xe4e7ea, rack: 0x5a4636,
+}).map(([k, c]) => [k, new THREE.MeshStandardMaterial({
+  color: c, roughness: k === 'mirror' || k === 'steel' ? 0.25 : 0.75, metalness: k === 'steel' ? 0.6 : 0, ...clip,
+})]));
+function lb(g, x1, z1, x2, z2, y1, y2, mat) {
+  const m = new THREE.Mesh(new THREE.BoxGeometry(x2 - x1, y2 - y1, z2 - z1), mat);
+  m.position.set((x1 + x2) / 2, (y1 + y2) / 2, (z1 + z2) / 2);
+  m.castShadow = m.receiveShadow = true;
+  m.userData.furn = true;
+  g.add(m);
+  return m;
+}
+function chair(g, x, z, back) {   // 1'3" square seat at 1'6"
+  lb(g, x, z, x + 1.3, z + 1.3, 1.4, 1.55, FM.wood);
+  for (const [a, b] of [[0.05, 0.05], [1.1, 0.05], [0.05, 1.1], [1.1, 1.1]]) lb(g, x + a, z + b, x + a + 0.15, z + b + 0.15, 0, 1.4, FM.wood);
+  const B = { back: [0, 0, 1.3, 0.15], front: [0, 1.15, 1.3, 1.3], left: [0, 0, 0.15, 1.3], right: [1.15, 0, 1.3, 1.3] }[back];
+  lb(g, x + B[0], z + B[1], x + B[2], z + B[3], 1.55, 3.0, FM.wood);
+}
+function bedAt(g, x, w) {
+  lb(g, x, 0.25, x + w, 6.5, 0, 1.1, FM.wood);
+  lb(g, x, 0, x + w, 0.25, 0, 2.9, FM.wood);                              // headboard, low enough to sit under a window
+  lb(g, x + 0.1, 0.3, x + w - 0.1, 6.4, 1.1, 1.75, FM.sheet);             // mattress
+  const n = w >= 4 ? 2 : 1, pw = (w - 0.4) / n - 0.15;
+  for (let i = 0; i < n; i++) lb(g, x + 0.25 + i * (pw + 0.15), 0.45, x + 0.25 + i * (pw + 0.15) + pw, 1.5, 1.75, 2.1, FM.pillow);
+  lb(g, x + 0.05, 3.0, x + w - 0.05, 6.45, 1.75, 1.83, FM.blanket);
+}
+function nightstand(g, x) {
+  lb(g, x + 0.1, 0.1, x + 1.5, 1.5, 0, 1.9, FM.oak);
+  lb(g, x + 0.55, 0.55, x + 1.05, 1.05, 1.9, 2.6, FM.ceramic);            // lamp
+}
+// w × d × h, clearance in front (cl), and where along the wall it prefers to sit
+const PIECES = {
+  bed: w => ({ w, d: 6.5, h: 2.9, cl: 1.8, align: 'center', build: g => bedAt(g, 0, w) }),
+  bedNS: w => ({ w: w + 3.2, d: 6.5, h: 2.9, cl: 1.8, align: 'center', build: g => { nightstand(g, 0); bedAt(g, 1.6, w); nightstand(g, 1.6 + w); } }),
+  wardrobe: w => ({ w, d: 2, h: 7, cl: 1.8, align: 'corner', build: g => {
+    lb(g, 0, 0, w, 2, 0, 7, FM.wood);
+    const n = Math.max(2, Math.round(w / 1.5));
+    for (let i = 1; i < n; i++) lb(g, i * w / n - 0.02, 2, i * w / n + 0.02, 2.03, 0.2, 6.8, FM.black);
+    for (let i = 0; i < n; i++) { const hx = i % 2 ? i * w / n + 0.15 : (i + 1) * w / n - 0.25; lb(g, hx, 2, hx + 0.1, 2.08, 3.2, 4.2, FM.steel); }
+  } }),
+  sofa: w => ({ w, d: 5.8, h: 2.75, cl: 0.6, align: 'center', build: g => {   // sofa + coffee table + rug
+    lb(g, 0, 0, w, 0.8, 0, 2.75, FM.fabric);
+    lb(g, 0, 0.8, w, 3, 0, 1.3, FM.fabric);
+    lb(g, 0, 0.8, 0.55, 3, 0, 2.1, FM.fabric); lb(g, w - 0.55, 0.8, w, 3, 0, 2.1, FM.fabric);
+    lb(g, 0.55, 0.8, w - 0.55, 2.95, 1.3, 1.55, FM.cushion);
+    lb(g, 0.55, 0.8, w - 0.55, 1.3, 1.55, 2.5, FM.cushion);
+    const tw = Math.min(3.5, w - 1.5), tx = (w - tw) / 2;
+    lb(g, tx, 4.2, tx + tw, 5.8, 1.25, 1.4, FM.oak);
+    for (const [a, b] of [[0.1, 4.3], [tw - 0.3, 4.3], [0.1, 5.5], [tw - 0.3, 5.5]]) lb(g, tx + a, b, tx + a + 0.2, b + 0.2, 0, 1.25, FM.oak);
+    lb(g, tx - 0.6, 3.2, tx + tw + 0.6, 5.8, 0, 0.03, FM.rug).userData.decor = true;
+  } }),
+  tv: () => ({ w: 5, d: 1.4, h: 4.7, cl: 0, align: 'center', build: g => {   // 5' unit, 55" screen
+    lb(g, 0, 0, 5, 1.4, 0, 1.7, FM.oak);
+    lb(g, 0.5, 0.2, 4.5, 0.35, 2.4, 4.7, FM.black);
+  } }),
+  dining: () => ({ w: 5.1, d: 4.6, h: 3, cl: 0.4, align: 'center', build: g => {   // 4-seater, table end to the wall
+    lb(g, 1.3, 0.3, 3.8, 4.3, 2.35, 2.5, FM.oak);
+    for (const [a, b] of [[1.4, 0.4], [3.5, 0.4], [1.4, 4.0], [3.5, 4.0]]) lb(g, a, b, a + 0.2, b + 0.2, 0, 2.35, FM.oak);
+    for (const z of [0.8, 2.6]) { chair(g, 0, z, 'left'); chair(g, 3.8, z, 'right'); }
+  } }),
+  counter: w => ({ w, d: 2, h: 2.9, cl: 2.3, align: 'corner', build: g => {   // platform 2' deep, 2'10" high
+    lb(g, 0, 0, w, 1.9, 0, 2.7, FM.cabinet);
+    lb(g, 0, 0, w, 2, 2.7, 2.85, FM.granite);
+    for (let x = 1.5; x < w - 0.3; x += 1.5) lb(g, x - 0.02, 1.9, x + 0.02, 1.93, 0.35, 2.6, FM.black);
+    lb(g, 0.4, 0.3, 2.4, 1.7, 2.85, 2.95, FM.black);                       // 2-burner stove
+    for (const bx of [0.65, 1.55]) lb(g, bx, 0.6, bx + 0.6, 1.2, 2.95, 2.98, FM.steel);
+    if (w >= 5) { const kx = w - 2.3; lb(g, kx, 0.35, kx + 1.8, 1.55, 2.8, 2.87, FM.steel); lb(g, kx + 0.85, 0.12, kx + 0.95, 0.3, 2.85, 3.0, FM.steel); }
+  } }),
+  fridge: () => ({ w: 2.3, d: 2.2, h: 5.8, cl: 2.3, align: 'corner', build: g => {
+    lb(g, 0, 0, 2.3, 2.2, 0, 5.8, FM.appliance);
+    lb(g, 0.05, 2.2, 2.25, 2.22, 3.9, 3.95, FM.black);
+    lb(g, 1.9, 2.2, 2.0, 2.3, 2.5, 3.7, FM.steel); lb(g, 1.9, 2.2, 2.0, 2.3, 4.1, 5.0, FM.steel);
+  } }),
+  wc: () => ({ w: 1.5, d: 2.4, h: 2.8, cl: 0.8, align: 'center', build: g => {
+    lb(g, 0.15, 0, 1.35, 0.65, 1.3, 2.8, FM.ceramic);
+    lb(g, 0.3, 0.65, 1.2, 2.3, 0, 1.3, FM.ceramic);
+    lb(g, 0.25, 0.65, 1.25, 2.35, 1.3, 1.38, FM.ceramic);
+  } }),
+  basin: () => ({ w: 1.8, d: 1.5, h: 5.6, cl: 0.9, align: 'center', build: g => {   // with mirror above
+    lb(g, 0.7, 0.15, 1.1, 0.6, 0, 2.5, FM.ceramic);
+    lb(g, 0.05, 0, 1.75, 1.4, 2.5, 2.8, FM.ceramic);
+    lb(g, 0.85, 0.1, 0.95, 0.35, 2.8, 3.05, FM.steel);
+    lb(g, 0.1, 0, 1.7, 0.05, 3.6, 5.6, FM.mirror);
+  } }),
+  shower: () => ({ w: 2.8, d: 2.8, h: 6.8, cl: 0, align: 'corner', build: g => {
+    lb(g, 0, 0, 2.8, 2.8, 0, 0.12, FM.ceramic);
+    lb(g, 1.35, 0, 1.45, 0.12, 0, 6.7, FM.steel);
+    lb(g, 1.1, 0.12, 1.7, 0.9, 6.55, 6.7, FM.steel);
+  } }),
+  washer: () => ({ w: 2, d: 2, h: 2.8, cl: 1.5, align: 'corner', build: g => {
+    lb(g, 0, 0, 2, 2, 0, 2.8, FM.appliance);
+    lb(g, 0.5, 2, 1.5, 2.03, 0.8, 1.8, FM.black);
+    lb(g, 0.1, 2, 1.9, 2.03, 2.35, 2.65, FM.steel);
+  } }),
+  plant: () => ({ w: 1.3, d: 1.3, h: 3.4, cl: 0, align: 'corner', build: g => {
+    lb(g, 0.25, 0.25, 1.05, 1.05, 0, 1.1, FM.pot);
+    const leaf = new THREE.Mesh(new THREE.IcosahedronGeometry(0.7, 1), FM.leaf);
+    leaf.position.set(0.65, 2.0, 0.65); leaf.scale.set(1, 1.3, 1); leaf.castShadow = true; leaf.userData.furn = true;
+    g.add(leaf);
+  } }),
+  chair1: () => ({ w: 1.6, d: 1.6, h: 3, cl: 0.3, align: 'corner', build: g => chair(g, 0.15, 0.15, 'back') }),
+  dining2: () => ({ w: 2.5, d: 5.4, h: 3, cl: 0.4, align: 'center', build: g => {   // 2-seater against the wall
+    lb(g, 0, 1.4, 2.5, 3.9, 2.35, 2.5, FM.oak);
+    for (const [a, b] of [[0.1, 1.5], [2.2, 1.5], [0.1, 3.6], [2.2, 3.6]]) lb(g, a, b, a + 0.2, b + 0.2, 0, 2.35, FM.oak);
+    chair(g, 0.6, 0.1, 'back'); chair(g, 0.6, 4.0, 'front');
+  } }),
+  chairs: () => ({ w: 3.8, d: 1.6, h: 3, cl: 0.3, align: 'center', build: g => {   // two chairs and a side table
+    chair(g, 0.1, 0.15, 'back'); chair(g, 2.4, 0.15, 'back');
+    lb(g, 1.55, 0.4, 2.25, 1.1, 1.7, 1.8, FM.oak); lb(g, 1.85, 0.7, 1.95, 0.8, 0, 1.7, FM.oak);
+  } }),
+  shoe: () => ({ w: 3, d: 1.2, h: 3, cl: 1, align: 'corner', build: g => {
+    lb(g, 0, 0, 3, 1.2, 0, 3, FM.rack);
+    for (const y of [1, 2]) lb(g, 0.05, 1.2, 2.95, 1.23, y, y + 0.05, FM.black);
+  } }),
+  study: () => ({ w: 3.5, d: 3.3, h: 3, cl: 0.6, align: 'corner', build: g => {
+    lb(g, 0, 0, 3.5, 2, 2.4, 2.55, FM.oak);
+    lb(g, 0, 0, 0.15, 2, 0, 2.4, FM.oak); lb(g, 3.35, 0, 3.5, 2, 0, 2.4, FM.oak);
+    lb(g, 2.3, 0.1, 3.35, 1.9, 1.6, 2.4, FM.oak);
+    chair(g, 1.1, 2.0, 'front');
+  } }),
+};
+// Room name → pieces in order; each piece lists sizes to try, biggest first. The hardest-to-fit piece goes
+// first (a wardrobe can't sit under a window; a fridge needs a solid wall), the flexible ones after.
+const FURNISH = [
+  [/^M\.? ?BED/, [[['wardrobe', 6], ['wardrobe', 5], ['wardrobe', 4], ['wardrobe', 3]], [['bedNS', 6], ['bedNS', 5], ['bed', 6], ['bed', 5]], [['study']]]],
+  [/BEDROOM/, [[['wardrobe', 5], ['wardrobe', 4], ['wardrobe', 3]], [['bedNS', 5], ['bed', 5], ['bedNS', 3], ['bed', 3]], [['study']]]],
+  [/^WIW$/, [[['wardrobe', 5], ['wardrobe', 4]], [['wardrobe', 5], ['wardrobe', 4], ['wardrobe', 3]]]],
+  [/KITCHEN/, [[['fridge']], [['counter', 9], ['counter', 8], ['counter', 7], ['counter', 6], ['counter', 5], ['counter', 4], ['counter', 3]]]],
+  [/HALL|LIVING/, [[['sofa', 6.5], ['sofa', 5]], [['tv']], [['dining'], ['dining2']], [['plant']]]],
+  [/FOYER/, [[['shoe']], [['plant']]]],
+  [/BATH/, [[['shower']], [['basin']]]],
+  [/TOILET|^WC$/, [[['wc']], [['basin']]]],
+  [/^WB$/, [[['basin']]]],
+  [/DRY/, [[['washer']]]],
+  [/BALCONY/, [[['chairs'], ['chair1']], [['plant']]]],
+];
+const overlaps = (a, b, e = 0.08) => a[0] < b[2] - e && a[2] > b[0] + e && a[1] < b[3] - e && a[3] > b[1] + e;
+const within = (a, r) => a[0] >= r[0] - 0.12 && a[1] >= r[1] - 0.12 && a[2] <= r[2] + 0.12 && a[3] <= r[3] + 0.12;
+const PRIORITY = { bed: 10, bedNS: 10, sofa: 10, counter: 10, wc: 10, wardrobe: 6, fridge: 5, tv: 4, shower: 4, basin: 3, dining: 2 };
+const OPPOSITE = { back: 'front', front: 'back', left: 'right', right: 'left' };
+// Try every wall of the room and every position along it; take the first spot clear of doors, walls,
+// windows (tall pieces only) and furniture already placed, with walking room in front.
+function placePiece(room, variants, sides, taken) {
+  const [x1, y1, x2, y2] = room.r;
+  for (const [kind, size] of variants) {
+    const p = PIECES[kind](size);
+    for (const side of sides) {
+      const along = side === 'back' || side === 'front', lo = along ? x1 : y1, hi = along ? x2 : y2;
+      const ts = [];
+      for (let t = lo + 0.05; t + p.w <= hi - 0.05 + 1e-6; t += 0.25) ts.push(t);
+      const mid = (lo + hi) / 2;
+      ts.sort((a, b) => p.align === 'center'
+        ? Math.abs(a + p.w / 2 - mid) - Math.abs(b + p.w / 2 - mid)
+        : Math.min(a - lo, hi - a - p.w) - Math.min(b - lo, hi - b - p.w));
+      for (const t of ts) {
+        const fp = side === 'back' ? [t, y1, t + p.w, y1 + p.d] : side === 'front' ? [t, y2 - p.d, t + p.w, y2]
+          : side === 'left' ? [x1, t, x1 + p.d, t + p.w] : [x2 - p.d, t, x2, t + p.w];
+        const cz = !p.cl ? null : side === 'back' ? [fp[0], fp[3], fp[2], fp[3] + p.cl] : side === 'front' ? [fp[0], fp[1] - p.cl, fp[2], fp[1]]
+          : side === 'left' ? [fp[2], fp[1], fp[2] + p.cl, fp[3]] : [fp[0] - p.cl, fp[1], fp[0], fp[3]];
+        if (!within(fp, room.r) || (cz && !within(cz, room.r))) continue;
+        if (plan.doors[room.fi].some(z => overlaps(fp, z))) continue;
+        if (plan.walls[room.fi].some(z => overlaps(fp, z))) continue;
+        if (p.h > WIN.win[0] && plan.wins[room.fi].some(z => overlaps(fp, z))) continue;
+        if (taken.some(o => overlaps(fp, o.fp, 0.02) || (o.cz && overlaps(fp, o.cz, 0.02)))) continue;
+        if (cz && (taken.some(o => overlaps(cz, o.fp, 0.02)) || plan.walls[room.fi].some(z => overlaps(cz, z)))) continue;
+        const g = new THREE.Group();
+        p.build(g);
+        g.rotation.y = { back: 0, front: Math.PI, left: Math.PI / 2, right: -Math.PI / 2 }[side];
+        g.position.set(side === 'back' ? t : side === 'front' ? t + p.w : side === 'left' ? x1 : x2, room.lvl + 0.04,
+          side === 'back' ? y1 : side === 'front' ? y2 : side === 'left' ? t + p.w : t);
+        taken.push({ fp, cz });
+        return { g, side, kind };
+      }
+    }
+  }
+  return null;
+}
+function furnish() {
+  const skipped = [];
+  for (const room of plan.rooms) {
+    const rule = FURNISH.find(([re]) => re.test(room.name));
+    if (!rule) continue;
+    if (!room.g.userData.furnGroup) {
+      room.g.userData.furnGroup = new THREE.Group();
+      room.g.add(room.g.userData.furnGroup);
+      plan.furn.push(room.g.userData.furnGroup);
+    }
+    // try the room's pieces in the listed order and with the first two swapped; keep whichever layout
+    // fits the more important pieces (a bed matters more than a study table)
+    const groups = rule[1], orders = [groups];
+    if (groups.length > 1) orders.push([groups[1], groups[0], ...groups.slice(2)]);
+    let best = null;
+    for (const order of orders) {
+      const taken = [], placed = [], missed = [];
+      let sofaSide = null, score = 0;
+      for (const variants of order) {
+        const kind = variants[0][0];
+        const sides = kind === 'tv' && sofaSide ? [OPPOSITE[sofaSide], 'back', 'front', 'left', 'right'] : ['back', 'left', 'right', 'front'];
+        const got = placePiece(room, variants, sides, taken);
+        if (!got) { missed.push(kind); continue; }
+        if (kind === 'sofa') sofaSide = got.side;
+        placed.push(got.g);
+        score += PRIORITY[kind] || 1;
+      }
+      if (!best || score > best.score) best = { score, placed, missed };
+    }
+    best.placed.forEach(g => room.g.userData.furnGroup.add(g));
+    best.missed.forEach(k => skipped.push(`${['G', '1st', '2nd'][room.fi]} ${room.name}: ${k}`));
+  }
+  return skipped;
 }
 
 // =====================================================================================
@@ -763,6 +997,8 @@ function leftFlat1(T) {
 }
 
 let floors = [], opt = 0;
+let furnOn = false;
+try { furnOn = localStorage.getItem('furniture') === '1'; } catch {}
 function build(i) {
   opt = i;
   labels.flat().forEach(l => l.element.remove());
@@ -776,6 +1012,7 @@ function build(i) {
   floors = []; labels = [[], [], [], []]; roomMeshes = []; obstacles = []; walkables = [];
   const o = OPTIONS[i];
   stairHole = o.stair.hole;
+  plan = newPlan();
   o.floors.forEach(([ox, oy, s, draw], fi) => {
     const g = new THREE.Group(), lvl = fi * FH;
     fi === 0 ? slab(g, lvl, [[0, 0, W, D]]) : slabWithHole(g, lvl, o.stair.hole);
@@ -785,6 +1022,8 @@ function build(i) {
     floors.push(g);
   });
   floors.push(terrace(o));
+  window.__furnSkipped = furnish();   // pieces that did not fit, for checking
+  plan.furn.forEach(f => f.visible = furnOn);
   floors.forEach(f => house.add(f));
   document.getElementById('info').textContent = `OPT 0${i + 1} · Total built-up G+2: ${o.area} sq.ft`;
   obtns.forEach((b, j) => b.classList.toggle('on', j === i));
@@ -801,6 +1040,17 @@ root.add(site);
 box(root, -60, D + 3, W + 60, D + 25, -0.49, -0.45, M.road);
 
 // ---- UI
+function setFurniture(on) {
+  furnOn = on;
+  document.getElementById('modeEmpty').classList.toggle('on', !on);
+  document.getElementById('modeFurn').classList.toggle('on', on);
+  plan.furn.forEach(f => f.visible = on);
+  obstacles = []; walkables = [];
+  if (walking) buildCollision();
+  try { localStorage.setItem('furniture', on ? '1' : '0'); } catch {}
+}
+document.getElementById('modeEmpty').onclick = () => setFurniture(false);
+document.getElementById('modeFurn').onclick = () => setFurniture(true);
 // collapsible control panel; remembers the choice, and tucks itself away while walking
 const ui = document.getElementById('ui'), collapseBtn = document.getElementById('collapse');
 function setCollapsed(c, remember = true) {
@@ -885,6 +1135,13 @@ function spawn(i) {
   feet = i * FH;
   camera.position.set(x - W / 2, feet + EYE, y - D / 2);
   camera.rotation.set(0, 0, 0);
+  const c = camera.position;
+  search: for (let r = 0.5; blocked(c.x, c.z) && r <= 8; r += 0.5) {   // furniture may stand on the spawn spot
+    for (let k = 0; k < 16; k++) {
+      const x = c.x + r * Math.cos(k * Math.PI / 8), z = c.z + r * Math.sin(k * Math.PI / 8);
+      if (!blocked(x, z)) { c.x = x; c.z = z; break search; }
+    }
+  }
 }
 function blocked(x, z) {
   for (const b of obstacles) {
@@ -936,15 +1193,17 @@ if (isTouch) {
 document.getElementById('walk').onclick = () => isTouch ? enterWalk() : walker.lock();
 walker.addEventListener('lock', enterWalk);
 walker.addEventListener('unlock', exitWalk);
+function buildCollision() {
+  obstacles = []; walkables = [];
+  root.updateMatrixWorld(true);
+  root.traverse(o => {
+    if (!o.isMesh || o === site || o.userData.decor || (o.userData.furn && !furnOn)) return;
+    obstacles.push(new THREE.Box3().setFromObject(o));
+    if (o.material !== M.glass) walkables.push(o);
+  });
+}
 function enterWalk() {
-  if (!obstacles.length) {
-    root.updateMatrixWorld(true);
-    root.traverse(o => {
-      if (!o.isMesh || o === site || o.userData.decor) return;
-      obstacles.push(new THREE.Box3().setFromObject(o));
-      if (o.material !== M.glass) walkables.push(o);
-    });
-  }
+  if (!obstacles.length) buildCollision();
   saved = { pos: camera.position.clone(), target: controls.target.clone() };
   walking = true; controls.enabled = false; focus = null;
   panelWasCollapsed = ui.classList.contains('collapsed'); setCollapsed(true, false);
@@ -1017,6 +1276,7 @@ addEventListener('keydown', e => {
 addEventListener('keyup', e => keys[e.code] = false);
 
 build(0);
+setFurniture(furnOn);
 window.__3dReady = true;
 document.getElementById('bootError').style.display = 'none';   // in case the slow-start notice already appeared
 
