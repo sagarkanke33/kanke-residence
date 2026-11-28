@@ -26,7 +26,7 @@
   .lbl { font-size:11px; line-height:1.2; text-align:center; color:#7a1010; background:#ffffffcc; padding:2px 5px; border-radius:4px; pointer-events:none; white-space:nowrap; }
   .lbl b { display:block; font-size:12px; }
   #bootError { display:none; position:fixed; left:max(16px, env(safe-area-inset-left, 0px)); right:max(16px, env(safe-area-inset-right, 0px)); bottom:calc(24px + env(safe-area-inset-bottom, 0px)); background:#fff; border:1px solid var(--line); border-left:4px solid #d1242f; border-radius:10px; padding:14px 16px; font-size:14px; line-height:1.45; box-shadow:0 4px 18px #0002; z-index:20; }
-  #bootError b { display:block; margin-bottom:4px; }
+  #bootError > b:first-child { display:block; margin-bottom:4px; }
   #hint { display:none; position:fixed; bottom:calc(16px + env(safe-area-inset-bottom, 0px)); left:50%; transform:translateX(-50%); background:#000a; color:#fff; font-size:13px; padding:8px 14px; border-radius:8px; z-index:10; text-align:center; }
   canvas { touch-action:none; position:fixed; top:0; left:0; }
   #touchUI { display:none; position:fixed; inset:0; z-index:9; pointer-events:none; user-select:none; -webkit-user-select:none; }
@@ -85,7 +85,8 @@
 <noscript><div id="bootError" style="display:block"><b>JavaScript is turned off.</b> Open this page in Safari or Chrome to see the 3D model.</div></noscript>
 <script>
   // if the 3D module hasn't started after a few seconds (file previews, very old browsers, offline), say why
-  setTimeout(() => { if (!window.__3dReady) document.getElementById('bootError').style.display = 'block'; }, 6000);
+  // (slow mobile connections can take a while to fetch the 3D library, so wait generously)
+  setTimeout(() => { if (!window.__3dReady) document.getElementById('bootError').style.display = 'block'; }, 15000);
 </script>
 <!-- import-map support for older iPhones/iPads (iOS Safari before 16.4) -->
 <script async src="https://cdn.jsdelivr.net/npm/es-module-shims@1.10.0/dist/es-module-shims.js"></script>
@@ -1017,6 +1018,7 @@ addEventListener('keyup', e => keys[e.code] = false);
 
 build(0);
 window.__3dReady = true;
+document.getElementById('bootError').style.display = 'none';   // in case the slow-start notice already appeared
 
 addEventListener('resize', () => {
   camera.aspect = innerWidth / innerHeight; camera.updateProjectionMatrix();
