@@ -27,6 +27,18 @@
   button.on { background:var(--accent); color:#fff; border-color:var(--accent); }
   .lbl { font-size:11px; line-height:1.2; text-align:center; color:#7a1010; background:#ffffffcc; padding:2px 5px; border-radius:4px; pointer-events:none; white-space:nowrap; }
   .lbl b { display:block; font-size:12px; }
+  .dim { font-size:10px; line-height:1.25; text-align:center; color:#fff; background:#1f4e8ccc; padding:2px 5px; border-radius:4px; pointer-events:none; white-space:nowrap; }
+  .dim b { display:block; font-size:10.5px; }
+  .dim i { font-style:normal; opacity:.8; }
+  .dim.wall { background:#2f6b4fcc; }
+  .dim.area { background:#a2571bd9; }
+  #areaInfo { font-size:11.5px; line-height:1.45; margin:0 0 8px; padding:6px 8px; border-radius:6px; background:#a2571b14; border:1px solid #a2571b40; }
+  #areaInfo b { font-weight:600; }
+  #dimFilter button { font-size:11px; padding:4px 7px; }
+  #areaInfo table { border-collapse:collapse; width:100%; font-variant-numeric:tabular-nums; }
+  #areaInfo td { padding:1px 0; } #areaInfo td + td { text-align:right; padding-left:8px; }
+  .dim.person { background:#5b4a7acc; }
+  .human { font-size:10.5px; color:#fff; background:#3b3f46d9; padding:2px 6px; border-radius:10px; pointer-events:none; white-space:nowrap; }
   #bootError { display:none; position:fixed; left:max(16px, env(safe-area-inset-left, 0px)); right:max(16px, env(safe-area-inset-right, 0px)); bottom:calc(24px + env(safe-area-inset-bottom, 0px)); background:#fff; border:1px solid var(--line); border-left:4px solid #d1242f; border-radius:10px; padding:14px 16px; font-size:14px; line-height:1.45; box-shadow:0 4px 18px #0002; z-index:20; }
   #bootError > b:first-child { display:block; margin-bottom:4px; }
   #hint { display:none; position:fixed; bottom:calc(16px + env(safe-area-inset-bottom, 0px)); left:50%; transform:translateX(-50%); background:#000a; color:#fff; font-size:13px; padding:8px 14px; border-radius:8px; z-index:10; text-align:center; }
@@ -52,6 +64,7 @@
   <h2>Design option</h2>
   <div class="row" id="options"></div>
   <div id="info"></div>
+  <div id="areaInfo" hidden></div>
   <h2>Mode</h2>
   <div class="row">
     <button id="modeEmpty">Without furniture</button>
@@ -77,6 +90,16 @@
   <div class="row">
     <button id="cut" class="on">Cut walls</button>
     <button id="labels" class="on">Room labels</button>
+  </div>
+  <div class="row">
+    <button id="humans">Human figure</button>
+    <button id="dims">Show sizes</button>
+  </div>
+  <div class="row" id="dimFilter" hidden>
+    <button data-cat="furn">Furniture</button>
+    <button data-cat="wall">Walls</button>
+    <button data-cat="open">Doors &amp; windows</button>
+    <button data-cat="room">Areas</button>
   </div>
   <div class="row">
     <button id="walk">🚶 Walk inside</button>
@@ -401,15 +424,17 @@ function tracer(g, lvl, fi, ox, oy, s) {
   };
 }
 
-// Stairs as a chain of flights {r, dir, n} and landings {r}; together they climb one storey.
+// Stairs as a chain of flights {r, dir, n} and landings {r}; together they climb one storey. A flight of n risers
+// has n-1 treads across its run (its last riser steps up onto the landing), so treads come out at the NBC
+// minimum of 10" (250 mm) with risers of 7.5" (190 mm) or less.
 // Each step is ~1' deep so the flight above leaves headroom (approximates a sloped waist slab).
 function stairs(parent, lvl, { segs, cores = [] }) {
   const rise = FH / segs.reduce((t, sg) => t + (sg.n || 0), 0);
   let h = lvl;
   for (const { r: [x1, y1, x2, y2], dir, n } of segs) {
     if (!n) { box(parent, x1, y1, x2, y2, Math.max(lvl, h - 0.6), Math.max(h, lvl + 0.05), M.stair); continue; }
-    for (let i = 0; i < n; i++) {
-      const t = h + (i + 1) * rise, a = i / n, b = (i + 1) / n;
+    for (let i = 0; i < n - 1; i++) {
+      const t = h + (i + 1) * rise, a = i / (n - 1), b = (i + 1) / (n - 1);
       let [sx1, sy1, sx2, sy2] = [x1, y1, x2, y2];
       if (dir === '+x') [sx1, sx2] = [x1 + (x2 - x1) * a, x1 + (x2 - x1) * b];
       if (dir === '-x') [sx1, sx2] = [x2 - (x2 - x1) * b, x2 - (x2 - x1) * a];
@@ -456,7 +481,7 @@ function car(parent, x, y) {   // parked nose-out, x/y = back-left corner in fee
 // width along the wall (x), depth out from the wall (z, back against the wall at z = 0), height up (y).
 // =====================================================================================
 const four = () => [[], [], [], []];
-const newPlan = () => ({ walls: four(), doors: four(), wins: four(), rooms: [], furn: [], grids: [],
+const newPlan = () => ({ summary: [], walls: four(), doors: four(), wins: four(), rooms: [], furn: [], grids: [],
   boxes: four(), winInfo: four(), doorInfo: four(), fps: four(), allRooms: [] });
 
 // ---- Walkability. Each storey is rasterised into 3" cells. Walls are padded by 6" and furniture by 11"
@@ -556,13 +581,19 @@ function nightstand(g, x) {
 }
 // w × d × h, clearance in front (cl), and where along the wall it prefers to sit
 const PIECES = {
-  bed: w => ({ w, d: 6.5, h: 2.9, cl: 1.8, align: 'center', build: g => bedAt(g, 0, w) }),
-  bedNS: w => ({ w: w + 3.2, d: 6.5, h: 2.9, cl: 1.8, align: 'center', build: g => { nightstand(g, 0); bedAt(g, 1.6, w); nightstand(g, 1.6 + w); } }),
-  wardrobe: w => ({ w, d: 2, h: 7, cl: 1.8, align: 'corner', build: g => {
+  bed: w => ({ w, d: 6.5, h: 2.9, cl: 2, sideCl: 2, sideNeed: 1, align: 'center', build: g => bedAt(g, 0, w) }),
+  bedNS: w => ({ w: w + 3.2, d: 6.5, h: 2.9, cl: 2, sideCl: 2, sideNeed: 1, align: 'center', build: g => { nightstand(g, 0); bedAt(g, 1.6, w); nightstand(g, 1.6 + w); } }),
+  wardrobe: w => ({ w, d: 2, h: 7, cl: 2.35, align: 'corner', build: g => {
     lb(g, 0, 0, w, 2, 0, 7, FM.wood);
     const n = Math.max(2, Math.round(w / 1.5));
     for (let i = 1; i < n; i++) lb(g, i * w / n - 0.02, 2, i * w / n + 0.02, 2.03, 0.2, 6.8, FM.black);
     for (let i = 0; i < n; i++) { const hx = i % 2 ? i * w / n + 0.15 : (i + 1) * w / n - 0.25; lb(g, hx, 2, hx + 0.1, 2.08, 3.2, 4.2, FM.steel); }
+  } }),
+  wardrobeS: w => ({ w, d: 2, h: 7, cl: 1.8, align: 'corner', build: g => {   // sliding doors
+    lb(g, 0, 0, w, 2, 0, 7, FM.wood);
+    lb(g, 0.05, 2, w / 2 + 0.05, 2.04, 0.15, 6.85, FM.oak);
+    lb(g, w / 2 - 0.05, 2.04, w - 0.05, 2.08, 0.15, 6.85, FM.oak);
+    for (const x of [w / 2 - 0.35, w / 2 + 0.25]) lb(g, x, 2.04, x + 0.1, 2.12, 2.8, 4.6, FM.steel);
   } }),
   sofaS: w => ({ w, d: 3, h: 2.75, cl: 1.6, align: 'center', build: g => sofaBody(g, w) }),   // compact, no table
   sofa: w => ({ w, d: 5.8, h: 2.75, cl: 0.6, align: 'center', build: g => {   // sofa + coffee table + rug
@@ -576,34 +607,40 @@ const PIECES = {
     lb(g, 0, 0, w, 1.4, 0, 1.7, FM.oak);
     lb(g, 0.5, 0.2, w - 0.5, 0.35, w >= 5 ? 2.4 : 2.7, 4.7, FM.black);
   } }),
-  dining: () => ({ w: 5.1, d: 4.6, h: 3, cl: 0.4, align: 'center', build: g => {   // 4-seater, table end to the wall
+  dining: () => ({ w: 5.1, d: 4.6, h: 3, cl: 0.4, sideCl: 1.5, sideNeed: 2, align: 'center', build: g => {   // 4-seater, table end to the wall
     lb(g, 1.3, 0.3, 3.8, 4.3, 2.35, 2.5, FM.oak);
     for (const [a, b] of [[1.4, 0.4], [3.5, 0.4], [1.4, 4.0], [3.5, 4.0]]) lb(g, a, b, a + 0.2, b + 0.2, 0, 2.35, FM.oak);
     for (const z of [0.8, 2.6]) { chair(g, 0, z, 'left'); chair(g, 3.8, z, 'right'); }
   } }),
-  counter: w => ({ w, d: 2, h: 2.9, cl: 2.3, align: 'corner', build: g => {   // platform 2' deep, 2'10" high
-    lb(g, 0, 0, w, 1.9, 0, 2.7, FM.cabinet);
-    lb(g, 0, 0, w, 2, 2.7, 2.85, FM.granite);
-    for (let x = 1.5; x < w - 0.3; x += 1.5) lb(g, x - 0.02, 1.9, x + 0.02, 1.93, 0.35, 2.6, FM.black);
-    lb(g, 0.4, 0.3, 2.4, 1.7, 2.85, 2.95, FM.black);                       // 2-burner stove
-    for (const bx of [0.65, 1.55]) lb(g, bx, 0.6, bx + 0.6, 1.2, 2.95, 2.98, FM.steel);
-    if (w >= 5) { const kx = w - 2.3; lb(g, kx, 0.35, kx + 1.8, 1.55, 2.8, 2.87, FM.steel); lb(g, kx + 0.85, 0.12, kx + 0.95, 0.3, 2.85, 3.0, FM.steel); }
+  counter: w => ({ w, d: 2, h: 2.9, cl: 3, align: 'corner', build: g => {   // platform 2' deep, top at 2'9" (838 mm)
+    lb(g, 0, 0, w, 1.9, 0, 2.6, FM.cabinet);
+    lb(g, 0, 0, w, 2, 2.6, 2.75, FM.granite);
+    for (let x = 1.5; x < w - 0.3; x += 1.5) lb(g, x - 0.02, 1.9, x + 0.02, 1.93, 0.35, 2.5, FM.black);
+    lb(g, 0.4, 0.3, 2.4, 1.7, 2.75, 2.85, FM.black);                       // 2-burner stove
+    for (const bx of [0.65, 1.55]) lb(g, bx, 0.6, bx + 0.6, 1.2, 2.85, 2.88, FM.steel);
+    if (w >= 5) { const kx = w - 2.3; lb(g, kx, 0.35, kx + 1.8, 1.55, 2.7, 2.77, FM.steel); lb(g, kx + 0.85, 0.12, kx + 0.95, 0.3, 2.75, 2.95, FM.steel); }
   } }),
   fridge: () => ({ w: 2.3, d: 2.2, h: 5.8, cl: 2.3, align: 'corner', build: g => {
     lb(g, 0, 0, 2.3, 2.2, 0, 5.8, FM.appliance);
     lb(g, 0.05, 2.2, 2.25, 2.22, 3.9, 3.95, FM.black);
     lb(g, 1.9, 2.2, 2.0, 2.3, 2.5, 3.7, FM.steel); lb(g, 1.9, 2.2, 2.0, 2.3, 4.1, 5.0, FM.steel);
   } }),
-  wc: () => ({ w: 1.5, d: 2.4, h: 2.8, cl: 0.8, pad: 0.4, align: 'center', build: g => {
+  wc: () => ({ w: 1.5, d: 2.4, h: 2.8, cl: 1.75, pad: 0.4, align: 'center', build: g => {
     lb(g, 0.15, 0, 1.35, 0.65, 1.3, 2.8, FM.ceramic);
     lb(g, 0.3, 0.65, 1.2, 2.3, 0, 1.3, FM.ceramic);
     lb(g, 0.25, 0.65, 1.25, 2.35, 1.3, 1.38, FM.ceramic);
   } }),
-  basin: () => ({ w: 1.8, d: 1.5, h: 5.6, cl: 0.9, pad: 0.4, align: 'center', build: g => {   // with mirror above
-    lb(g, 0.7, 0.15, 1.1, 0.6, 0, 2.5, FM.ceramic);
-    lb(g, 0.05, 0, 1.75, 1.4, 2.5, 2.8, FM.ceramic);
-    lb(g, 0.85, 0.1, 0.95, 0.35, 2.8, 3.05, FM.steel);
+  basin: () => ({ w: 1.8, d: 1.5, h: 5.6, cl: 1.6, pad: 0.4, align: 'center', build: g => {   // rim at 2'8" (813 mm), mirror above
+    lb(g, 0.7, 0.15, 1.1, 0.6, 0, 2.4, FM.ceramic);
+    lb(g, 0.05, 0, 1.75, 1.4, 2.4, 2.67, FM.ceramic);
+    lb(g, 0.85, 0.1, 0.95, 0.35, 2.67, 2.92, FM.steel);
     lb(g, 0.1, 0, 1.7, 0.05, 3.6, 5.6, FM.mirror);
+  } }),
+  wcIndian: () => ({ w: 1.6, d: 2.2, h: 1.6, cl: 1, pad: 0.4, align: 'center', build: g => {   // floor-level pan on a low step
+    lb(g, 0, 0.1, 1.6, 2.2, 0, 0.25, FM.ceramic);
+    lb(g, 0.45, 0.45, 1.15, 1.85, 0.25, 0.27, FM.mirror);
+    for (const x of [0.15, 1.15]) lb(g, x, 1.1, x + 0.3, 1.7, 0.25, 0.3, FM.ceramic);   // foot rests
+    lb(g, 0.75, 0, 0.85, 0.15, 1.3, 1.6, FM.steel);                                      // tap
   } }),
   shower: () => ({ w: 2.8, d: 2.8, h: 6.8, cl: 0, pad: 0.2, align: 'corner', build: g => {
     lb(g, 0, 0, 2.8, 2.8, 0, 0.12, FM.ceramic);
@@ -643,21 +680,21 @@ const PIECES = {
     lb(g, 0, 0, 0.15, 1.7, 0, 2.4, FM.oak); lb(g, 2.85, 0, 3, 1.7, 0, 2.4, FM.oak);
     chair(g, 0.85, 1.7, 'front');
   } }),
-  run: w => ({ w, d: 2, h: 2.9, cl: 2.3, align: 'corner', build: g => {   // second kitchen counter run with a microwave
-    lb(g, 0, 0, w, 1.9, 0, 2.7, FM.cabinet);
-    lb(g, 0, 0, w, 2, 2.7, 2.85, FM.granite);
-    for (let x = 1.5; x < w - 0.3; x += 1.5) lb(g, x - 0.02, 1.9, x + 0.02, 1.93, 0.35, 2.6, FM.black);
-    lb(g, w - 1.9, 0.2, w - 0.2, 1.5, 2.85, 3.85, FM.black);
+  run: w => ({ w, d: 2, h: 2.9, cl: 3, align: 'corner', build: g => {   // second kitchen counter run with a microwave
+    lb(g, 0, 0, w, 1.9, 0, 2.6, FM.cabinet);
+    lb(g, 0, 0, w, 2, 2.6, 2.75, FM.granite);
+    for (let x = 1.5; x < w - 0.3; x += 1.5) lb(g, x - 0.02, 1.9, x + 0.02, 1.93, 0.35, 2.5, FM.black);
+    lb(g, w - 1.9, 0.2, w - 0.2, 1.5, 2.75, 3.75, FM.black);
   } }),
   bench: () => ({ w: 3, d: 1.4, h: 1.6, cl: 1, align: 'corner', build: g => {
     lb(g, 0, 0, 3, 1.4, 1.25, 1.55, FM.oak);
     lb(g, 0.1, 0.1, 0.35, 1.3, 0, 1.25, FM.oak); lb(g, 2.65, 0.1, 2.9, 1.3, 0, 1.25, FM.oak);
   } }),
   chair1: () => ({ w: 1.6, d: 1.6, h: 3, cl: 0.3, align: 'corner', build: g => chair(g, 0.15, 0.15, 'back') }),
-  dining2: () => ({ w: 2.5, d: 5.4, h: 3, cl: 0.4, align: 'center', build: g => {   // 2-seater against the wall
-    lb(g, 0, 1.4, 2.5, 3.9, 2.35, 2.5, FM.oak);
-    for (const [a, b] of [[0.1, 1.5], [2.2, 1.5], [0.1, 3.6], [2.2, 3.6]]) lb(g, a, b, a + 0.2, b + 0.2, 0, 2.35, FM.oak);
-    chair(g, 0.6, 0.1, 'back'); chair(g, 0.6, 4.0, 'front');
+  dining2: () => ({ w: 5.1, d: 2.9, h: 3, cl: 0.4, sideCl: 1.5, sideNeed: 2, align: 'center', build: g => {   // 2-seater, 2'6" square table
+    lb(g, 1.3, 0.2, 3.8, 2.7, 2.35, 2.5, FM.oak);
+    for (const [a, b] of [[1.4, 0.3], [3.5, 0.3], [1.4, 2.4], [3.5, 2.4]]) lb(g, a, b, a + 0.2, b + 0.2, 0, 2.35, FM.oak);
+    chair(g, 0, 0.8, 'left'); chair(g, 3.8, 0.8, 'right');
   } }),
   chairs: () => ({ w: 3.8, d: 1.6, h: 3, cl: 0.3, align: 'center', build: g => {   // two chairs and a side table
     chair(g, 0.1, 0.15, 'back'); chair(g, 2.4, 0.15, 'back');
@@ -678,24 +715,31 @@ const area = r => (r[2] - r[0]) * (r[3] - r[1]);
 // Room name (and optional size test) → pieces in order; each piece lists sizes to try, biggest first. The hardest-to-fit piece goes
 // first (a wardrobe can't sit under a window; a fridge needs a solid wall), the flexible ones after.
 const FURNISH = [
-  [/^M\.? ?BED/, [[['wardrobe', 6], ['wardrobe', 5], ['wardrobe', 4], ['wardrobe', 3]], [['bedNS', 6], ['bedNS', 5], ['bed', 6], ['bed', 5]], [['dresser']], [['study'], ['studyS']], [['armchair']]]],
-  [/BEDROOM/, [[['wardrobe', 5], ['wardrobe', 4], ['wardrobe', 3]], [['bedNS', 5], ['bed', 5], ['bedNS', 3], ['bed', 3]], [['study'], ['studyS']], [['dresser']], [['armchair']]]],
+  [/^M\.? ?BED/, [[['wardrobe', 6], ['wardrobe', 5], ['wardrobe', 4], ['wardrobe', 3], ['wardrobeS', 5], ['wardrobeS', 4], ['wardrobeS', 3]], [['bedNS', 6], ['bedNS', 5], ['bed', 6], ['bed', 5]], [['dresser']], [['study'], ['studyS']], [['armchair']]]],
+  [/BEDROOM/, [[['wardrobe', 5], ['wardrobe', 4], ['wardrobe', 3], ['wardrobeS', 5], ['wardrobeS', 4], ['wardrobeS', 3]], [['bedNS', 5], ['bed', 5], ['bedNS', 3], ['bed', 3]], [['study'], ['studyS']], [['dresser']], [['armchair']]]],
   [/^WIW$/, [[['wardrobe', 5], ['wardrobe', 4]], [['wardrobe', 5], ['wardrobe', 4], ['wardrobe', 3]]]],
   [/KITCHEN/, [[['fridge']], [['counter', 9], ['counter', 8], ['counter', 7], ['counter', 6], ['counter', 5], ['counter', 4], ['counter', 3]], [['run', 6], ['run', 5], ['run', 4], ['run', 3]]]],
   [/HALL|LIVING/, [[['sofaS', 5], ['sofaS', 4]], [['tv', 5], ['tv', 4]], [['sideTable']], [['bookshelf']]], r => area(r) < 100],   // small 1RK halls
   [/HALL|LIVING/, [[['sofa', 6.5], ['sofa', 5], ['sofaS', 6.5], ['sofaS', 5]], [['tv', 5], ['tv', 4]], [['dining'], ['dining2']], [['armchair']], [['sideTable']], [['bookshelf']]]],
   [/FOYER/, [[['shoe']], [['bench']]]],
   [/BATH/, [[['shower']], [['basin']]]],
-  [/TOILET|^WC$/, [[['wc']], [['basin']]]],
+  [/TOILET|^WC$/, [[['wc'], ['wcIndian']], [['basin']]]],
   [/^WB$/, [[['basin']]]],
   [/DRY/, [[['washer']]]],
   [/BALCONY/, [[['washer']]], r => Math.min(r[2] - r[0], r[3] - r[1]) < 2.8],   // narrow utility balcony
   [/BALCONY/, [[['chairs'], ['chair1']]]],
 ];
+let currentSofa = null;   // { fp, side } of the sofa already placed in the room being furnished
+function tvDistance(sofa, tvSide, tvFp) {   // sofa seat (eye) to screen, in feet
+  const c = f => [(f[0] + f[2]) / 2, (f[1] + f[3]) / 2], [sx, sy] = c(sofa.fp), [tx, ty] = c(tvFp);
+  const eye = { back: [sx, sofa.fp[1] + 1.8], front: [sx, sofa.fp[3] - 1.8], left: [sofa.fp[0] + 1.8, sy], right: [sofa.fp[2] - 1.8, sy] }[sofa.side];
+  const scr = { back: [tx, tvFp[1] + 0.3], front: [tx, tvFp[3] - 0.3], left: [tvFp[0] + 0.3, ty], right: [tvFp[2] - 0.3, ty] }[tvSide];
+  return Math.hypot(eye[0] - scr[0], eye[1] - scr[1]);
+}
 const overlaps = (a, b, e = 0.08) => a[0] < b[2] - e && a[2] > b[0] + e && a[1] < b[3] - e && a[3] > b[1] + e;
 const within = (a, r) => a[0] >= r[0] - 0.12 && a[1] >= r[1] - 0.12 && a[2] <= r[2] + 0.12 && a[3] <= r[3] + 0.12;
 // essentials outweigh any number of extras, so a room never trades its bed for a dressing table
-const PRIORITY = { bed: 100, bedNS: 100, sofa: 100, sofaS: 100, counter: 100, wc: 100, wardrobe: 30, fridge: 20, tv: 15, shower: 15,
+const PRIORITY = { wardrobeS: 30, bed: 100, bedNS: 100, sofa: 100, sofaS: 100, counter: 100, wc: 100, wcIndian: 100, wardrobe: 30, fridge: 20, tv: 15, shower: 15,
   basin: 10, dining: 5, run: 4, study: 3, dresser: 3 };
 const OPPOSITE = { back: 'front', front: 'back', left: 'right', right: 'left' };
 // Try every wall of the room and every position along it; take the first spot clear of doors, walls,
@@ -724,6 +768,18 @@ function placePiece(room, variants, sides, taken) {
         if (p.h > WIN.win[0] && plan.wins[room.fi].some(z => overlaps(fp, z))) continue;
         if (taken.some(o => overlaps(fp, o.fp, 0.02) || (o.cz && overlaps(fp, o.cz, 0.02)))) continue;
         if (cz && (taken.some(o => overlaps(cz, o.fp, 0.02)) || plan.walls[room.fi].some(z => overlaps(cz, z)))) continue;
+        // room to get in beside a bed / pull out the dining chairs
+        let sideKeep = [];
+        if (p.sideCl) {
+          const c = p.sideCl, zs = side === 'back' || side === 'front'
+            ? [[fp[0] - c, fp[1], fp[0], fp[3]], [fp[2], fp[1], fp[2] + c, fp[3]]]
+            : [[fp[0], fp[1] - c, fp[2], fp[1]], [fp[0], fp[3], fp[2], fp[3] + c]];
+          sideKeep = zs.filter(z => within(z, room.r) && !plan.walls[room.fi].some(w => overlaps(z, w)) && !taken.some(o => overlaps(z, o.fp, 0.02)));
+          if (sideKeep.length < p.sideNeed) continue;
+          sideKeep = sideKeep.slice(0, p.sideNeed);
+        }
+        // a TV must be at least 1.2 × its screen size from the sofa seat
+        if (kind === 'tv' && currentSofa && tvDistance(currentSofa, side, fp) < (size >= 5 ? 55 : 43) * 0.0254 * 1.2 / 0.3048) continue;
         // people must still get everywhere, and reach this piece from its usable side
         const grid = floorGrid(room.fi), trial = grid.blocked.slice();
         const pad = p.pad ?? FURN_PAD;   // fixtures you stand right up against (WC, basin) need less room around them
@@ -743,7 +799,7 @@ function placePiece(room, variants, sides, taken) {
         g.position.set(side === 'back' ? t : side === 'front' ? t + p.w : side === 'left' ? x1 : x2, room.lvl + 0.04,
           side === 'back' ? y1 : side === 'front' ? y2 : side === 'left' ? t + p.w : t);
         taken.push({ fp, cz });
-        plan.fps[room.fi].push(fp);
+        for (const z of sideKeep) taken.push({ fp: [0, 0, 0, 0], cz: z });
         g.userData.piece = { kind, size, side, fp };
         return { g, side, kind };
       }
@@ -791,19 +847,20 @@ function furnish() {
     const first = pref.first || [];
     const groups = [...rule[1]].sort((a, b) => (first.indexOf(a[0][0]) + 1 || 99) - (first.indexOf(b[0][0]) + 1 || 99));
     const orders = [groups];
-    if (groups.length > 1) orders.push([groups[1], groups[0], ...groups.slice(2)]);
+    if (groups.length > 1 && groups[1][0][0] !== 'tv') orders.push([groups[1], groups[0], ...groups.slice(2)]);
     let best = null;
     const grid = floorGrid(room.fi), start = { blocked: grid.blocked, lost: grid.lost };
     for (const order of orders) {
       grid.blocked = start.blocked; grid.lost = start.lost;
       const taken = [], placed = [], missed = [];
       let sofaSide = null, score = 0;
+      currentSofa = null;
       for (const variants of order) {
         const kind = variants[0][0];
         const sides = pref.sides?.[kind] || (kind === 'tv' && sofaSide ? [OPPOSITE[sofaSide], 'back', 'front', 'left', 'right'] : ['back', 'left', 'right', 'front']);
         const got = placePiece(room, variants, sides, taken);
         if (!got) { missed.push(kind); continue; }
-        if (kind === 'sofa' || kind === 'sofaS') sofaSide = got.side;
+        if (kind === 'sofa' || kind === 'sofaS') { sofaSide = got.side; currentSofa = { fp: got.g.userData.piece.fp, side: got.side }; }
         placed.push(got.g);
         score += PRIORITY[kind] || 1;
       }
@@ -811,6 +868,7 @@ function furnish() {
     }
     grid.blocked = best.blocked; grid.lost = best.lost;
     best.placed.forEach(g => room.g.userData.furnGroup.add(g));
+    best.placed.forEach(g => plan.fps[room.fi].push(g.userData.piece.fp));   // only the layout actually kept
     best.missed.forEach(k => skipped.push(`${['G', '1st', '2nd'][room.fi]} ${room.name}: ${k}`));
   }
   return skipped;
@@ -820,7 +878,7 @@ function furnish() {
 // The four design options from the PDF (OPT 01–04). Option 1 is in feet; 2–4 are traced
 // in drawing pixels, each floor with its own origin on the sheet.
 // =====================================================================================
-const dogleg = (xa1, xa2, xb1, xb2, y0, y1, y2, n = 9) => ({
+const dogleg = (xa1, xa2, xb1, xb2, y0, y1, y2, n = 8) => ({
   segs: [{ r: [xa1, y0, xa2, y1], dir: '+y', n }, { r: [Math.min(xa1, xb1), y1, Math.max(xa2, xb2), y2] }, { r: [xb1, y0, xb2, y1], dir: '-y', n }],
 });
 
@@ -1183,6 +1241,7 @@ try { furnOn = localStorage.getItem('furniture') === '1'; } catch {}
 function build(i) {
   opt = i;
   labels.flat().forEach(l => l.element.remove());
+  [...dimTags.flat(), ...humanTags.flat()].forEach(t => { t.obj.element.remove(); t.obj.removeFromParent(); });
   house.traverse(o => {
     if (o.isLineSegments) o.geometry.dispose();
     if (!o.isMesh) return;
@@ -1210,10 +1269,11 @@ function build(i) {
     tank.castShadow = true; tank.userData.real = true;
     floors[3].add(tank);
   }
+  floors.forEach(f => house.add(f));   // attach first: size tags and labels are placed from real world positions
   window.__furnSkipped = furnish();   // pieces that did not fit, for checking
   realDetails();
+  addHumansAndSizes();
   plan.furn.forEach(f => f.visible = furnOn);
-  floors.forEach(f => house.add(f));
   document.getElementById('info').textContent = `OPT 0${i + 1} · Total built-up G+2: ${o.area} sq.ft`;
   obtns.forEach((b, j) => b.classList.toggle('on', j === i));
   apply();
@@ -1565,6 +1625,7 @@ function setFurniture(on) {
   obstacles = []; walkables = [];
   if (walking) buildCollision();
   try { localStorage.setItem('furniture', on ? '1' : '0'); } catch {}
+  if (floors.length) apply();   // furniture size tags follow the mode
 }
 document.getElementById('modeEmpty').onclick = () => setFurniture(false);
 document.getElementById('modeFurn').onclick = () => setFurniture(true);
@@ -1603,6 +1664,340 @@ const fbtns = names.map((n, i) => {
   document.getElementById('floors').appendChild(b);
   return b;
 });
+// ---- Scale figures and size tags ----------------------------------------------------------------------
+// Typical Indian adults: a man of 5'5" (165 cm) and a woman of 5'0" (152 cm), drawn as plain grey figures.
+let dimTags = [[], [], [], []], humanTags = [[], [], [], []], humanGroups = [], humanParts = [];
+let showHumans = false, showDims = false;
+try { showHumans = localStorage.getItem('humans') === '1'; showDims = localStorage.getItem('dims') === '1'; } catch {}
+const ftin = v => { const i = Math.round(v * 12); return `${Math.floor(i / 12)}'${i % 12}"`; };
+const cm = v => Math.round(v * 30.48);
+// Not sliced by the wall cut, so a person's full height always reads.
+const look = c => new THREE.MeshStandardMaterial({ color: c, roughness: 0.85 });
+const SKIN = look(0xb98260), HAIR = look(0x1b1816), SHOE = look(0x2a2522);
+// Jointed figure in feet, facing +z with feet at the origin. Poses: stand, sit, cook.
+// Joint angles turn about x; negative swings a limb forward.
+const POSES = {
+  stand: { hip: 0, knee: 0, lean: 0, head: 0, shoulder: 0.05, spread: 0.08, elbow: -0.15 },
+  sit: { hip: -1.5, knee: 1.5, lean: -0.12, head: 0.05, shoulder: -0.45, spread: 0.05, elbow: -0.85, pelvisY: 1.62 },
+  cook: { hip: 0, knee: 0, lean: 0.12, head: 0.3, shoulder: -0.55, spread: 0.12, elbow: -1.0 },
+};
+function person({ height, shirt, pants, female = false, pose = 'stand' }) {
+  const k = height / 5.42, P = POSES[pose], g = new THREE.Group();
+  Object.assign(g.userData, { height, pose, who: female ? 'Woman' : 'Man' });
+  const part = (parent, geo, mat, x, y, z) => {
+    const m = new THREE.Mesh(geo, mat);
+    m.position.set(x, y, z); m.castShadow = true; m.userData.decor = true;
+    parent.add(m);
+    return m;
+  };
+  const joint = (parent, x, y, z, rx = 0, rz = 0) => {
+    const j = new THREE.Group();
+    j.position.set(x, y, z); j.rotation.set(rx, 0, rz);
+    parent.add(j);
+    return j;
+  };
+  const limb = (parent, r, len, mat) => part(parent, new THREE.CapsuleGeometry(r * k, len * k, 4, 10), mat, 0, -(len / 2 + r) * k, 0);
+  const pelvis = joint(g, 0, P.pelvisY ?? 2.85 * k, 0);
+  part(pelvis, new THREE.SphereGeometry(0.45 * k, 16, 10), pants, 0, 0.05 * k, 0).scale.set(female ? 1.05 : 0.95, 0.55, 0.7);
+  for (const sd of [-1, 1]) {   // legs: thigh, shin, shoe
+    const hip = joint(pelvis, sd * 0.25 * k, -0.05 * k, 0, P.hip);
+    limb(hip, 0.2, 1.05, pants);
+    const knee = joint(hip, 0, -1.45 * k, 0, P.knee);
+    limb(knee, 0.16, 1.0, pants);
+    const ankle = joint(knee, 0, -1.33 * k, 0, -(P.hip + P.knee));
+    part(ankle, new THREE.BoxGeometry(0.3 * k, 0.18 * k, 0.78 * k), SHOE, 0, -0.08 * k, 0.2 * k);
+  }
+  const spine = joint(pelvis, 0, 0.15 * k, 0, P.lean);
+  part(spine, new THREE.CapsuleGeometry(0.5 * k, 0.85 * k, 6, 14), shirt, 0, 0.8 * k, 0).scale.set(female ? 0.88 : 1, 1, 0.6);
+  if (female) {   // kurti falling to the knees
+    const hem = part(pelvis, new THREE.CylinderGeometry(0.47 * k, 0.6 * k, 1.5 * k, 16, 1, true), shirt, 0, -0.65 * k, 0);
+    hem.material = shirt.clone(); hem.material.side = THREE.DoubleSide;
+    if (pose === 'sit') hem.visible = false;
+  }
+  const neck = joint(spine, 0, 1.62 * k, 0, P.head);
+  part(neck, new THREE.CapsuleGeometry(0.12 * k, 0.12 * k, 4, 8), SKIN, 0, 0.12 * k, 0);
+  part(neck, new THREE.SphereGeometry(0.36 * k, 20, 14), SKIN, 0, 0.5 * k, 0.02 * k).scale.set(0.9, 1.08, 0.98);
+  part(neck, new THREE.SphereGeometry(0.38 * k, 20, 12), HAIR, 0, 0.62 * k, -0.04 * k).scale.set(0.95, 0.72, 1);
+  if (female) part(neck, new THREE.SphereGeometry(0.17 * k, 12, 10), HAIR, 0, 0.55 * k, -0.4 * k);   // hair bun
+  for (const sd of [-1, 1]) {   // arms: sleeve, forearm, hand
+    const shoulder = joint(spine, sd * (female ? 0.58 : 0.66) * k, 1.42 * k, 0, P.shoulder, sd * P.spread);
+    limb(shoulder, 0.14, 0.72, shirt);
+    const elbow = joint(shoulder, 0, -0.98 * k, 0, P.elbow);
+    limb(elbow, 0.115, 0.62, SKIN);
+    part(elbow, new THREE.SphereGeometry(0.13 * k, 10, 8), SKIN, 0, -0.95 * k, 0).scale.set(0.8, 1.2, 0.6);
+  }
+  return g;
+}
+function freeSpot(fi, r) {   // a point in the room at least 1' from walls and furniture, nearest its centre
+  const cx = (r[0] + r[2]) / 2, cy = (r[1] + r[3]) / 2, rects = [...plan.walls[fi], ...plan.fps[fi], stairHole];
+  let best = null;
+  for (let x = r[0] + 1; x <= r[2] - 1; x += 0.5) for (let y = r[1] + 1; y <= r[3] - 1; y += 0.5) {
+    if (rects.some(q => x > q[0] - 1 && x < q[2] + 1 && y > q[1] - 1 && y < q[3] + 1)) continue;
+    const d = Math.hypot(x - cx, y - cy);
+    if (!best || d < best.d) best = { x, y, d };
+  }
+  return best;
+}
+const tag = (cls, html, x, y, z) => {
+  const el = document.createElement('div');
+  el.className = cls; el.innerHTML = html;
+  const o = new CSS2DObject(el);
+  o.position.set(x, y, z);
+  root.add(o);
+  return o;
+};
+const PIECE_NAME = {
+  bed: 'Bed', bedNS: 'Bed + side tables', wardrobe: 'Wardrobe', wardrobeS: 'Sliding wardrobe', sofa: 'Sofa + coffee table',
+  sofaS: 'Sofa', tv: 'TV unit', dining: 'Dining table (4)', dining2: 'Dining table (2)', counter: 'Kitchen counter', run: 'Counter',
+  fridge: 'Fridge', wc: 'WC', wcIndian: 'Indian WC', basin: 'Wash basin', shower: 'Shower', washer: 'Washing machine',
+  chairs: 'Chairs', chair1: 'Chair', shoe: 'Shoe rack', bench: 'Bench', study: 'Study desk', studyS: 'Study desk',
+  armchair: 'Armchair', sideTable: 'Side table', bookshelf: 'Bookshelf', dresser: 'Dressing table',
+};
+const m2 = sqft => (sqft * 0.092903).toFixed(1);
+// floor totals: rooms (carpet), the floor space walls stand on, and the stair opening, measured on a 1.2" grid
+function floorSummary(fi) {
+  const G = 0.1, NX = Math.ceil(W / G), NY = Math.ceil(D / G);
+  const cover = rects => {
+    const m = new Uint8Array(NX * NY);
+    for (const [x1, y1, x2, y2] of rects)
+      for (let j = Math.max(0, Math.floor(y1 / G)); j < Math.min(NY, Math.ceil(y2 / G)); j++)
+        for (let i = Math.max(0, Math.floor(x1 / G)); i < Math.min(NX, Math.ceil(x2 / G)); i++) {
+          const cx = (i + 0.5) * G, cy = (j + 0.5) * G;
+          if (cx >= x1 && cx <= x2 && cy >= y1 && cy <= y2) m[j * NX + i] = 1;
+        }
+    return m;
+  };
+  const walls = cover(plan.boxes[fi].filter(b => b.z1 < 0.01).map(b => b.r));
+  const rooms = cover(plan.allRooms.filter(r => r.fi === fi).map(r => r.r));
+  let wallN = 0, roomN = 0;
+  for (let k = 0; k < walls.length; k++) { wallN += walls[k]; roomN += rooms[k] && !walls[k] ? 1 : 0; }
+  const parking = plan.allRooms.filter(r => r.fi === fi && r.kind === 'park').reduce((t, r) => t + area(r.r), 0);
+  return { plate: W * D, carpet: roomN * G * G, walls: wallN * G * G, stair: fi === 0 ? 0 : area(stairHole), parking };
+}
+function showAreaInfo() {
+  const el = document.getElementById('areaInfo'), S = plan.summary;
+  el.hidden = !showDims || walking || !S?.length;
+  if (el.hidden) return;
+  const row = (label, v) => `<tr><td>${label}</td><td>${Math.round(v)} sq ft</td><td>${m2(v)} m²</td></tr>`;
+  const names = ['Ground', 'First', 'Second'];
+  if (top < 3) {
+    const f = S[top];
+    el.innerHTML = `<b>${names[top]} floor area</b><table>${row('Floor plate', f.plate)}${row('Rooms (carpet)', f.carpet)}${f.parking ? row('&nbsp;&nbsp;of which parking', f.parking) : ''}${row('Walls', f.walls)}${f.stair ? row('Stair opening', f.stair) : ''}</table>`;
+  } else {
+    // homes only: open parking is not living space
+    const tot = S.reduce((t, f) => t + f.carpet - f.parking, 0), park = S.reduce((t, f) => t + f.parking, 0);
+    el.innerHTML = `<b>Carpet area by floor</b> (without parking)<table>${S.map((f, i) => row(names[i], f.carpet - f.parking)).join('')}${row('<b>Total</b>', tot)}${park ? row('Parking', park) : ''}</table>`;
+  }
+}
+function addHumansAndSizes() {
+  dimTags = [[], [], [], []]; humanTags = [[], [], [], []]; humanGroups = []; humanParts = [];
+  root.updateMatrixWorld(true);
+  for (let fi = 0; fi < 3; fi++) {
+    const lvl = fi * FH, hg = new THREE.Group();
+    floors[fi].add(hg); humanGroups.push(hg);
+    // a man standing and a man seated in the living room, a woman cooking at the kitchen counter
+    const kindOf = r => plan.allRooms.find(a => a.name === r.name && a.fi === fi)?.kind;
+    const biggest = kind => plan.rooms.filter(r => r.fi === fi && kindOf(r) === kind).sort((p, q) => area(q.r) - area(p.r))[0];
+    const pieceIn = (room, re) => room && (room.g.userData.furnGroup?.children || []).find(g => re.test(g.userData.piece?.kind || '') && overlaps(g.userData.piece.fp, room.r, -0.01));
+    const label = (obj, text, when) => {
+      root.updateMatrixWorld(true);
+      const box = new THREE.Box3().setFromObject(obj), head = box.max, c = box.getCenter(new THREE.Vector3());
+      humanTags[fi].push({ when, obj: tag('human', text, c.x + W / 2, head.y + 0.6, c.z + D / 2) });
+      // walk mode: looking at the person shows their height (and seated height when sitting)
+      const h = obj.userData.height;
+      const seated = obj.userData.pose === 'sit' ? ` · seated ${ftin(head.y - lvl)}` : '';
+      const t = { walkOnly: true, human: when, obj: tag('dim person', `<b>${obj.userData.who}</b>height ${ftin(h)}${seated}<br><i>${cm(h)} cm</i>`, c.x + W / 2, head.y + 0.4, c.z + D / 2) };
+      obj.userData.dimTag = t;
+      dimTags[fi].push(t);
+    };
+    const living = biggest('liv'), kitchen = biggest('kit');
+    const standAt = (room, opts, text, when) => {
+      const spot = room && freeSpot(fi, room.r);
+      if (!spot) return;
+      const f = person(opts);
+      f.position.set(spot.x, lvl, spot.y);
+      f.rotation.y = Math.atan2((room.r[0] + room.r[2]) / 2 - spot.x, (room.r[1] + room.r[3]) / 2 - spot.y) || 0.6;
+      f.userData.when = when;
+      hg.add(f); humanParts.push(f);
+      label(f, text, when);
+    };
+    standAt(living, { height: 5.42, shirt: look(0xd8d0c0), pants: look(0x2c3a52) }, 'Man 5\'5" · 165 cm · standing', 'always');
+    const sofa = pieceIn(living, /^sofa/);
+    if (sofa) {   // seated on the sofa cushion, back to the backrest, feet on the floor
+      const f = person({ height: 5.42, shirt: look(0x6e8fb3), pants: look(0x3b3f47), pose: 'sit' });
+      f.position.set(sofa.userData.piece.size * 0.3, 0, 1.35);
+      f.userData.when = 'furn';
+      sofa.add(f); humanParts.push(f);
+      label(f, 'Man 5\'5" · seated', 'furn');
+    }
+    const counter = pieceIn(kitchen, /^counter$/);
+    if (counter) {   // at the stove, facing the counter
+      const f = person({ height: 5.0, shirt: look(0xa8413a), pants: look(0xe6dccb), female: true, pose: 'cook' });
+      f.position.set(1.4, 0, 2.75); f.rotation.y = Math.PI;
+      f.userData.when = 'furn';
+      counter.add(f); humanParts.push(f);
+      label(f, 'Woman 5\'0" · 152 cm · cooking', 'furn');
+    }
+    standAt(kitchen, { height: 5.0, shirt: look(0xa8413a), pants: look(0xe6dccb), female: true }, 'Woman 5\'0" · 152 cm', 'nofurn');
+    // furniture: real overall size from the model itself
+    for (const room of plan.rooms.filter(r => r.fi === fi)) {
+      for (const g of room.g.userData.furnGroup?.children || []) {
+        const p = g.userData.piece;
+        if (!p || !overlaps(p.fp, room.r, -0.01)) continue;
+        // measure the furniture alone, not a person sitting on or standing at it
+        const b = new THREE.Box3();
+        g.traverse(o => { let q = o; while (q && q !== g && q.userData.height == null) q = q.parent; if (o.isMesh && q === g) b.expandByObject(o); });
+        const sx = b.max.x - b.min.x, sz = b.max.z - b.min.z, h = b.max.y - (lvl + 0.04), l = Math.max(sx, sz), w = Math.min(sx, sz);
+        const t = { furn: true, obj: tag('dim', `<b>${PIECE_NAME[p.kind] || p.kind}</b>${ftin(l)} × ${ftin(w)} · H ${ftin(h)}<br><i>${cm(l)} × ${cm(w)} × ${cm(h)} cm</i>`,
+          (b.min.x + b.max.x) / 2 + W / 2, b.max.y + 0.5, (b.min.z + b.max.z) / 2 + D / 2) };
+        g.userData.dimTag = t;
+        dimTags[fi].push(t);
+      }
+    }
+    // room areas: carpet (floor) area and paintable wall area (wall faces lining the room, less doors,
+    // windows and open sides), in sq ft and m²
+    for (const room of plan.rooms.filter(r => r.fi === fi)) {
+      const [x1, y1, x2, y2] = room.r, floorA = area(room.r);
+      let wallA = 0;
+      for (const [ex1, ey1, ex2, ey2] of [[x1, y1, x2, y1], [x1, y2, x2, y2], [x1, y1, x1, y2], [x2, y1, x2, y2]]) {
+        const alongX = ey1 === ey2;
+        for (const { r: [wx1, wy1, wx2, wy2], z1, z2 } of plan.boxes[fi]) {
+          const near = alongX ? Math.min(Math.abs(wy1 - ey1), Math.abs(wy2 - ey1)) < 0.35 : Math.min(Math.abs(wx1 - ex1), Math.abs(wx2 - ex1)) < 0.35;
+          const span = alongX ? Math.min(wx2, ex2) - Math.max(wx1, ex1) : Math.min(wy2, ey2) - Math.max(wy1, ey1);
+          if (near && span > 0.02) wallA += span * Math.max(0, Math.min(z2, WH) - z1);
+        }
+      }
+      const name = room.name.charAt(0) + room.name.slice(1).toLowerCase();
+      dimTags[fi].push({ type: 'room', room: room.r,
+        obj: tag('dim area', `<b>${name}</b>floor ${Math.round(floorA)} sq ft · walls ${Math.round(wallA)} sq ft<br><i>${m2(floorA)} m² · ${m2(wallA)} m² paintable</i>`,
+          (x1 + x2) / 2, lvl + 0.3, (y1 + y2) / 2 + Math.min(1.2, (y2 - y1) / 4)) });
+    }
+    plan.summary[fi] = floorSummary(fi);
+    // wall lengths: each side of every named room, measured inside the room
+    for (const room of plan.rooms.filter(r => r.fi === fi)) {
+      const [x1, y1, x2, y2] = room.r;
+      for (const [ex1, ey1, ex2, ey2, tx, ty] of [
+        [x1, y1, x2, y1, (x1 + x2) / 2, y1 + 0.7], [x1, y2, x2, y2, (x1 + x2) / 2, y2 - 0.7],
+        [x1, y1, x1, y2, x1 + 0.7, (y1 + y2) / 2], [x2, y1, x2, y2, x2 - 0.7, (y1 + y2) / 2],
+      ]) {
+        const len = Math.hypot(ex2 - ex1, ey2 - ey1);
+        if (len < 1.5) continue;
+        // the wall blocks lining this edge give its thickness and height (a balcony parapet is lower)
+        const alongX = ey1 === ey2;
+        let thick = 0, high = 0;
+        for (const { r: [wx1, wy1, wx2, wy2], z2 } of plan.boxes[fi]) {
+          const near = alongX ? Math.min(Math.abs(wy1 - ey1), Math.abs(wy2 - ey1)) < 0.35 : Math.min(Math.abs(wx1 - ex1), Math.abs(wx2 - ex1)) < 0.35;
+          const span = alongX ? Math.min(wx2, ex2) - Math.max(wx1, ex1) : Math.min(wy2, ey2) - Math.max(wy1, ey1);
+          if (!near || span < 0.3) continue;
+          thick = Math.max(thick, alongX ? wy2 - wy1 : wx2 - wx1);
+          high = Math.max(high, z2);
+        }
+        if (!thick) continue;   // open side (passage), no wall to measure
+        dimTags[fi].push({ type: 'wall', edge: [ex1, ey1, ex2, ey2], room: room.r,
+          obj: tag('dim wall', `<b>Wall</b>${ftin(len)} × ${ftin(thick)} · H ${ftin(high)}<br><i>${cm(len)} × ${cm(thick)} × ${cm(high)} cm</i>`, tx, lvl + 0.5, ty) });
+      }
+    }
+    // door and window openings
+    for (const d of plan.doorInfo[fi]) {
+      const w = d.b - d.a, cx = d.alongX ? (d.a + d.b) / 2 : (d.r[0] + d.r[2]) / 2, cy = d.alongX ? (d.r[1] + d.r[3]) / 2 : (d.a + d.b) / 2;
+      dimTags[fi].push({ type: 'door', obj: tag('dim', `<b>Door</b>${ftin(w)} × ${ftin(DOOR_H)}<br><i>${cm(w)} × ${cm(DOOR_H)} cm</i>`, cx, lvl + DOOR_H + 0.8, cy) });
+    }
+    for (const wv of plan.winInfo[fi]) {
+      const w = wv.b - wv.a, cx = wv.alongX ? (wv.a + wv.b) / 2 : (wv.r[0] + wv.r[2]) / 2, cy = wv.alongX ? (wv.r[1] + wv.r[3]) / 2 : (wv.a + wv.b) / 2;
+      dimTags[fi].push({ type: 'win', obj: tag('dim', `<b>Window</b>${ftin(w)} × ${ftin(wv.head - wv.sill)} · sill ${ftin(wv.sill)}<br><i>${cm(w)} × ${cm(wv.head - wv.sill)} cm</i>`, cx, lvl + wv.head + 0.6, cy) });
+    }
+  }
+}
+// Walk mode: show the size tag of whatever the crosshair (centre of the screen) is pointing at.
+const lookRay = new THREE.Raycaster(), CENTRE = new THREE.Vector2(0, 0);
+let lookTimer = 0, lastHit = null;
+const lookPoint = new THREE.Vector3();
+const shown = o => { for (; o; o = o.parent) if (!o.visible) return false; return true; };
+function updateLookTag(dt) {
+  if ((lookTimer -= dt) > 0) return;
+  lookTimer = 0.15;   // a few checks a second is plenty
+  let found = null;
+  if (showDims) {
+    camera.updateMatrixWorld();   // use where the viewer is looking now, not last frame
+    lookRay.setFromCamera(CENTRE, camera);
+    lookRay.far = 15;
+    const hit = lookRay.intersectObjects(house.children, true).find(h => h.object.isMesh && shown(h.object));
+    lastHit = hit || null;
+    if (hit) {
+      let o = hit.object;
+      while (o && !o.userData.dimTag && o !== house) o = o.parent;
+      found = o?.userData.dimTag || null;
+      lookPoint.copy(hit.point);
+      const m = hit.object.material, type = m === M.glass || m === M.winFrame ? 'win' : m === R.door || m === M.doorFrame ? 'door' : null;
+      if (!found && type) {   // window glass / frame, or a door: the nearest tag of that kind on this floor
+        const px = hit.point.x + W / 2, pz = hit.point.z + D / 2, fi = Math.min(2, Math.round(feet / FH));
+        let bestD = 4;
+        for (const t of dimTags[fi]) {
+          if (t.type !== type) continue;
+          const d = Math.hypot(t.obj.position.x - px, t.obj.position.z - pz);
+          if (d < bestD) { bestD = d; found = t; }
+        }
+      }
+    }
+  }
+  if (showDims && !found && lastHit) {   // a wall face: the room edge it lines, nearest the point looked at
+    const n = lastHit.face.normal.clone().transformDirection(lastHit.object.matrixWorld);
+    if (n.y > 0.5) {   // a floor: the room it belongs to
+      const px = lastHit.point.x + W / 2, pz = lastHit.point.z + D / 2, fi = Math.min(2, Math.round(feet / FH));
+      found = dimTags[fi].filter(t => t.type === 'room' && px >= t.room[0] && px <= t.room[2] && pz >= t.room[1] && pz <= t.room[3])
+        .sort((a, b) => area(a.room) - area(b.room))[0] || null;
+    }
+    if (Math.abs(n.y) < 0.5) {
+      const px = lastHit.point.x + W / 2, pz = lastHit.point.z + D / 2, fi = Math.min(2, Math.round(feet / FH));
+      // a point just in front of the wall (towards the viewer) tells which room's side this is
+      const qx = px + n.x * 0.8, qz = pz + n.z * 0.8;
+      let bestD = 1.2;
+      for (const t of dimTags[fi]) {
+        if (t.type !== 'wall') continue;
+        const [r0, r1, r2, r3] = t.room;
+        if (qx < r0 - 0.3 || qx > r2 + 0.3 || qz < r1 - 0.3 || qz > r3 + 0.3) continue;
+        const [ax, ay, bx, by] = t.edge, L2 = (bx - ax) ** 2 + (by - ay) ** 2;
+        const u = Math.max(0, Math.min(1, ((px - ax) * (bx - ax) + (pz - ay) * (by - ay)) / L2));
+        const d = Math.hypot(px - (ax + u * (bx - ax)), pz - (ay + u * (by - ay)));
+        if (d < bestD) { bestD = d; found = t; }
+      }
+    }
+  }
+  if (found && !catOn(found)) found = null;
+  if (found) found.at = lookPoint;
+  if (found) {   // show it right where the viewer is looking (its own spot may be out of view up close)
+    found.home ??= found.obj.position.clone();
+    found.obj.position.set(found.at.x + W / 2, found.at.y + 0.5, found.at.z + D / 2);
+  }
+  dimTags.flat().forEach(t => t.obj.visible = t === found);
+}
+const catOf = t => t.furn ? 'furn' : t.type === 'wall' ? 'wall' : t.type === 'room' ? 'room' : t.type === 'door' || t.type === 'win' ? 'open' : 'person';
+let dimCats = { furn: true, wall: true, open: true, room: true };
+try { Object.assign(dimCats, JSON.parse(localStorage.getItem('dimCats') || '{}')); } catch {}
+document.querySelectorAll('#dimFilter [data-cat]').forEach(b => {
+  b.classList.toggle('on', dimCats[b.dataset.cat]);
+  b.onclick = () => {
+    dimCats[b.dataset.cat] = !dimCats[b.dataset.cat];
+    b.classList.toggle('on', dimCats[b.dataset.cat]);
+    try { localStorage.setItem('dimCats', JSON.stringify(dimCats)); } catch {}
+    apply();
+  };
+});
+const catOn = t => catOf(t) === 'person' || dimCats[catOf(t)];
+function setHumans(on) {
+  showHumans = on;
+  document.getElementById('humans').classList.toggle('on', on);
+  try { localStorage.setItem('humans', on ? '1' : '0'); } catch {}
+  apply();
+}
+function setDims(on) {
+  showDims = on;
+  document.getElementById('dims').classList.toggle('on', on);
+  try { localStorage.setItem('dims', on ? '1' : '0'); } catch {}
+  apply();
+}
+document.getElementById('humans').onclick = () => setHumans(!showHumans);
+document.getElementById('dims').onclick = () => setDims(!showDims);
 function apply() {
   floors.forEach((f, i) => f.visible = walking || i <= top);
   fbtns.forEach((b, i) => b.classList.toggle('on', i === top));
@@ -1611,6 +2006,16 @@ function apply() {
     l.position.y = l.userData.lvl + (walking ? 6.4 : 0.5);   // overhead signs while walking
   }));
   lamp.visible = walking;
+  const present = when => when === 'always' || (when === 'furn') === furnOn;
+  humanGroups.forEach(g => g.visible = showHumans);
+  humanParts.forEach(f => f.visible = showHumans && present(f.userData.when));
+  humanTags.forEach((ts, i) => ts.forEach(t => t.obj.visible = showHumans && !walking && i === top && present(t.when)));
+  dimTags.forEach((ts, i) => ts.forEach(t => {
+    if (t.home && !walking) t.obj.position.copy(t.home);
+    t.obj.visible = showDims && !walking && i === top && (!t.furn || furnOn) && !t.walkOnly && catOn(t);
+  }));
+  showAreaInfo();
+  document.getElementById('dimFilter').hidden = !showDims;
   applyLighting();
   // dollhouse: slice walls 4.5' above the selected floor so rooms are visible from above
   cutPlane.constant = cut && !walking && top < 3 ? top * FH + 4.5 : 1e4;
@@ -1723,7 +2128,10 @@ function enterWalk() {
   saved = { pos: camera.position.clone(), target: controls.target.clone() };
   walking = true; controls.enabled = false; focus = null;
   panelWasCollapsed = ui.classList.contains('collapsed'); setCollapsed(true, false);
-  document.getElementById('hint').style.display = 'block'; document.body.classList.add('walking');
+  const hint = document.getElementById('hint');
+  hint.dataset.base ??= hint.textContent;
+  hint.textContent = hint.dataset.base + (showDims ? ' · Look at anything to see its size' : '');
+  hint.style.display = 'block'; document.body.classList.add('walking');
   apply();
   spawn(top < 3 ? top : 0);
   if (isTouch) setTimeout(() => document.getElementById('hint').style.display = 'none', 6000);
@@ -1796,6 +2204,8 @@ build(0);
 setFurniture(furnOn);
 setRealistic(realistic);
 setDoors(doorsOpen);
+setHumans(showHumans);
+setDims(showDims);
 window.__3dReady = true;
 document.getElementById('bootError').style.display = 'none';   // in case the slow-start notice already appeared
 
@@ -1806,7 +2216,7 @@ addEventListener('resize', () => {
 const clock = new THREE.Clock();
 renderer.setAnimationLoop(() => {
   const dt = Math.min(clock.getDelta(), 0.05);
-  if (walking) walk(dt);
+  if (walking) { walk(dt); updateLookTag(dt); }
   if (walking && realistic && !doorsOpen) {
     // with the doors shut, each one swings open as you walk up to it and closes again behind you
     const v = new THREE.Vector3();
