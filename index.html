@@ -31,6 +31,11 @@
   .dim b { display:block; font-size:10.5px; }
   .dim i { font-style:normal; opacity:.8; }
   .dim.wall { background:#2f6b4fcc; }
+  .dir { font-size:17px; font-weight:700; line-height:1.15; text-align:center; color:#fff; background:#8a2c1ee0; padding:4px 10px; border-radius:7px; pointer-events:none; white-space:nowrap; box-shadow:0 2px 6px #0004; }
+  .dir i { display:block; font-size:10.5px; font-weight:500; font-style:normal; opacity:.85; }
+  .dir.corner { font-size:13px; background:#5c4a2ed9; padding:3px 8px; }
+  #dirHud { display:none; position:fixed; top:calc(12px + env(safe-area-inset-top, 0px)); left:50%; transform:translateX(-50%); background:#000b; color:#fff; font-size:15px; padding:6px 14px; border-radius:20px; z-index:10; pointer-events:none; white-space:nowrap; }
+  body.walking.showDir #dirHud { display:block; }
   .tape { position:relative; font-size:12px; line-height:1.3; text-align:center; color:#111; background:#ffd84d; border:1px solid #b38f00; padding:3px 7px; border-radius:5px; pointer-events:none; white-space:nowrap; font-weight:600; }
   .tape i { font-style:normal; font-weight:400; font-size:10.5px; }
   body.measuring canvas { cursor:crosshair; }
@@ -93,6 +98,7 @@
   <div class="row">
     <button id="cut" class="on">Cut walls</button>
     <button id="labels" class="on">Room labels</button>
+    <button id="dirs">🧭 दिशा</button>
   </div>
   <div class="row">
     <button id="humans">Human figure</button>
@@ -111,6 +117,7 @@
   </div>
   </div>
 </div>
+<div id="dirHud"></div>
 <div id="hint">W A S D / arrows: move · Mouse: look · Shift: run · Walk up the stairs, or press 1–4 to jump to a floor · Esc: exit</div>
 <div id="touchUI">
   <div id="stick"><div id="knob"></div></div>
@@ -2259,6 +2266,60 @@ function addExtras(o) {
     }
   }
 }
+// ---- Directions in Marathi. From the drawing's compass: the right of the plan (+x) is North and the road
+// side (+z) is East, so the back of the plot is West and the left is South.
+const DIRS = [
+  ['उत्तर', 'North', [W + 4, 0.6, D / 2]], ['दक्षिण', 'South', [-4, 0.6, D / 2]],
+  ['पूर्व', 'East (road)', [W / 2, 0.6, D + 8]], ['पश्चिम', 'West', [W / 2, 0.6, -4]],
+];
+const CORNERS = [
+  ['ईशान्य', 'North-East', [W + 3, 0.6, D + 3]], ['आग्नेय', 'South-East', [-3, 0.6, D + 3]],
+  ['नैऋत्य', 'South-West', [-3, 0.6, -3]], ['वायव्य', 'North-West', [W + 3, 0.6, -3]],
+];
+const dirTags = [
+  ...DIRS.map(([mr, en, p]) => tag('dir', `${mr}<i>${en}</i>`, ...p)),
+  ...CORNERS.map(([mr, en, p]) => tag('dir corner', `${mr}<i>${en}</i>`, ...p)),
+];
+// compass on the lawn behind the plot (south-west corner), arrow pointing north
+const compass = new THREE.Group();
+{
+  const red = new THREE.MeshBasicMaterial({ color: 0xb3261e }), white = new THREE.MeshBasicMaterial({ color: 0xf5f1e8 });
+  const ring = new THREE.Mesh(new THREE.RingGeometry(2.6, 3.0, 48), white);
+  ring.rotation.x = -Math.PI / 2;
+  compass.add(ring);
+  const tip = new THREE.Shape([new THREE.Vector2(0, 2.8), new THREE.Vector2(0.7, 0), new THREE.Vector2(-0.7, 0)]);
+  const north = new THREE.Mesh(new THREE.ShapeGeometry(tip), red);
+  const south = new THREE.Mesh(new THREE.ShapeGeometry(tip), white);
+  north.rotation.x = south.rotation.x = -Math.PI / 2;
+  north.rotation.z = -Math.PI / 2;        // shape's +y turned to the plan's +x (north)
+  south.rotation.z = Math.PI / 2;
+  compass.add(north, south);
+  compass.position.set(-9, -0.44, -9);
+  compass.traverse(o => o.userData.decor = true);
+  root.add(compass);
+  dirTags.push(tag('dir corner', 'उ<i>N</i>', -9 + 3.8, 0.4, -9));
+}
+let showDir = true;
+try { showDir = localStorage.getItem('dirs') !== '0'; } catch {}
+function setDirs(on) {
+  showDir = on;
+  document.getElementById('dirs').classList.toggle('on', on);
+  document.body.classList.toggle('showDir', on);
+  try { localStorage.setItem('dirs', on ? '1' : '0'); } catch {}
+  apply();
+}
+document.getElementById('dirs').onclick = () => setDirs(!showDir);
+// walk mode: which way the viewer is facing
+const FACING = [['उत्तर', 'North'], ['ईशान्य', 'North-East'], ['पूर्व', 'East'], ['आग्नेय', 'South-East'],
+  ['दक्षिण', 'South'], ['नैऋत्य', 'South-West'], ['पश्चिम', 'West'], ['वायव्य', 'North-West']];
+const facingVec = new THREE.Vector3();
+function updateFacing() {
+  camera.getWorldDirection(facingVec);
+  const deg = (Math.atan2(facingVec.z, facingVec.x) * 180 / Math.PI + 360) % 360;   // 0° = north (+x), 90° = east (+z)
+  const [mr, en] = FACING[Math.round(deg / 45) % 8];
+  const el = document.getElementById('dirHud'), text = `🧭 तुम्ही पाहत आहात: ${mr} (${en})`;
+  if (el.textContent !== text) el.textContent = text;
+}
 function setHumans(on) {
   showHumans = on;
   document.getElementById('humans').classList.toggle('on', on);
@@ -2290,6 +2351,8 @@ function apply() {
     t.obj.visible = showDims && !walking && i === top && (!t.furn || furnOn) && !t.walkOnly && catOn(t);
   }));
   showAreaInfo();
+  dirTags.forEach(t => t.visible = showDir && !walking);
+  compass.visible = showDir;
   document.getElementById('dimFilter').hidden = !showDims;
   applyLighting();
   // dollhouse: slice walls 4.5' above the selected floor so rooms are visible from above
@@ -2539,6 +2602,7 @@ setRealistic(realistic);
 setDoors(doorsOpen);
 setHumans(showHumans);
 setDims(showDims);
+setDirs(showDir);
 window.__3dReady = true;
 document.getElementById('bootError').style.display = 'none';   // in case the slow-start notice already appeared
 
@@ -2549,7 +2613,7 @@ addEventListener('resize', () => {
 const clock = new THREE.Clock();
 renderer.setAnimationLoop(() => {
   const dt = Math.min(clock.getDelta(), 0.05);
-  if (walking) { walk(dt); updateLookTag(dt); }
+  if (walking) { walk(dt); updateLookTag(dt); if (showDir) updateFacing(); }
   if (walking && realistic && !doorsOpen) {
     // with the doors shut, each one swings open as you walk up to it and closes again behind you
     const v = new THREE.Vector3();
